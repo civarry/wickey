@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { parseArgs } from 'node:util';
 import { BRAND, envVar } from './brand.ts';
 import { config } from './config.ts';
@@ -111,6 +112,7 @@ Proxies (temporary base URL + key)
                          Replace the key (shown once) and restart the timer; the old key stops working now
   expire <id> [--grant]  End a proxy now, as if its time ran out (--grant uses ${BRAND.envPrefix}GRANT)
   delete <id>            Remove a proxy
+  --version, -v          Print the installed Wickey version
 
 Agent grants (let an agent mint its own short-lived keys within limits you set)
   grant create <name> --credential <c1>[,<c2>...] [--ttl 1h] [--key-ttl 10m]
@@ -496,10 +498,11 @@ async function main(argv: string[]): Promise<void> {
       budget: { type: 'string' },
       service: { type: 'boolean' },
       recovery: { type: 'boolean' },
+      version: { type: 'boolean', short: 'v' },
       help: { type: 'boolean', short: 'h' },
     },
   });
-  const [command, arg] = values.help ? ['help'] : positionals;
+  const [command, arg] = values.help ? ['help'] : values.version ? ['version'] : positionals;
   const enc = (s: string) => encodeURIComponent(s);
 
   switch (command) {
@@ -994,6 +997,12 @@ async function main(argv: string[]): Promise<void> {
       if (!arg) fail('Usage: wickey delete <id>');
       await call('DELETE', `/api/proxies/${enc(arg)}`);
       console.log(`Deleted proxy ${arg}.`);
+      return;
+    }
+
+    case 'version': {
+      const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string };
+      console.log(`${BRAND.command} ${pkg.version ?? 'unknown'}`);
       return;
     }
 

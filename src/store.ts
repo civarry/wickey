@@ -1358,14 +1358,41 @@ export function recentRequests(proxyId: string, limit = 20): RequestLogEntry[] {
   }));
 }
 
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
 /** Cross-proxy log page, newest first. Keyset by id (`before`), so rows arriving meanwhile never shift a page. */
-export function requestsPage(opts: { proxyId?: string; status?: 'ok' | 'refused'; before?: number; limit?: number }): { requests: (RequestLogEntry & { proxyLabel: string | null; grantId: string | null; grantName: string | null })[]; nextBefore: number | null } {
+export function requestsPage(opts: {
+  proxyId?: string;
+  status?: 'ok' | 'refused';
+  from?: number;
+  to?: number;
+  q?: string;
+  before?: number;
+  limit?: number;
+}): { requests: (RequestLogEntry & { proxyLabel: string | null; grantId: string | null; grantName: string | null })[]; nextBefore: number | null } {
   const n = Math.min(Math.max(Math.floor(opts.limit ?? 50) || 50, 1), 200);
   const where: string[] = [];
   const args: (string | number)[] = [];
   if (opts.proxyId !== undefined) { where.push('r.proxy_id = ?'); args.push(opts.proxyId); }
   if (opts.status === 'refused') where.push('r.refused_reason IS NOT NULL');
   if (opts.status === 'ok') where.push('r.refused_reason IS NULL');
+  if (opts.from !== undefined) { where.push('r.at >= ?'); args.push(opts.from); }
+  if (opts.to !== undefined) { where.push('r.at <= ?'); args.push(opts.to); }
+  const needle = opts.q?.trim();
+  if (needle) {
+    const pat = `%${escapeLike(needle.toLowerCase())}%`;
+    where.push(`(
+      LOWER(COALESCE(r.model, '')) LIKE ? ESCAPE '\\'
+      OR LOWER(COALESCE(p.label, '')) LIKE ? ESCAPE '\\'
+      OR LOWER(r.proxy_id) LIKE ? ESCAPE '\\'
+      OR LOWER(COALESCE(g.name, '')) LIKE ? ESCAPE '\\'
+      OR LOWER(COALESCE(r.refused_reason, '')) LIKE ? ESCAPE '\\'
+      OR CAST(r.status AS TEXT) LIKE ? ESCAPE '\\'
+    )`);
+    args.push(pat, pat, pat, pat, pat, pat);
+  }
   if (opts.before !== undefined) { where.push('r.id < ?'); args.push(opts.before); }
   const sql = `SELECT r.*, p.label AS proxy_label, p.grant_id AS grant_id, g.name AS grant_name
     FROM requests r JOIN proxies p ON p.id = r.proxy_id

@@ -32,9 +32,10 @@
   // The Proxies page stays mounted while Activity is open (open rows survive), so a plain anchor jump
   // has nothing to land on until it is shown again. Scroll once it is.
   async function onhash() {
+    const prevSection = section;
     hash = location.hash;
     await tick();
-    if (parseActivity(hash) || parseEvents(hash)) window.scrollTo(0, 0);
+    if ((parseActivity(hash) || parseEvents(hash)) && section !== prevSection) window.scrollTo(0, 0);
     else if (hash === '#credentials' || hash === '#proxies') document.getElementById(hash.slice(1))?.scrollIntoView();
   }
 
@@ -125,8 +126,8 @@
         <GraceBanner />
         {#if section !== 'events'}<EventsBanner />{/if}
 
-        {#if activity}<ActivityPage proxy={activity.proxy} status={activity.status} />{/if}
-        {#if events}<EventsPage type={events.type} />{/if}
+        {#if activity}<ActivityPage {...activity} />{/if}
+        {#if events}<EventsPage {...events} />{/if}
         <div class="flex flex-col gap-4" hidden={section === 'activity' || section === 'events'}>
           <ProxiesPage />
         </div>

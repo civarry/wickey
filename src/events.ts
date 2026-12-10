@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.ts';
 import { defaultKeychain, type Keychain } from './keychain.ts';
-import { bannerKey, type Trust } from './eventtext.ts';
+import { bannerKey, describeEvent, TYPE_LABEL, viaLabel, type Trust } from './eventtext.ts';
 import { notifyEvent } from './notify.ts';
 import { eventMac, isUnlocked, verifyEventMac } from './vault.ts';
 
@@ -404,17 +404,48 @@ export interface EventsPage {
   unseen: Record<string, number>;
 }
 
+function matchesEventQuery(e: EventEntry, needle: string): boolean {
+  if (describeEvent(e).toLowerCase().includes(needle)) return true;
+  if (e.type.toLowerCase().includes(needle)) return true;
+  if ((TYPE_LABEL[e.type] ?? '').toLowerCase().includes(needle)) return true;
+  if ((viaLabel(e.data) ?? '').toLowerCase().includes(needle)) return true;
+  for (const v of Object.values(e.data)) {
+    if (v != null && String(v).toLowerCase().includes(needle)) return true;
+  }
+  return false;
+}
+
 /**
  * Newest first. `before` is exclusive (pass the last seq of the previous page). `type` keeps one
- * event type. `seen` is the "last seen" marker (an entry's seq and hash) used to count `unseen`. It only counts
- * while that very entry is still in the log: a log cut back or rewritten under it makes every entry new again.
+ * event type; `from`/`to` bound entry timestamps (ms, inclusive); `q` filters by text. `seen` is
+ * the "last seen" marker (an entry's seq and hash) used to count `unseen` over the whole log.
  */
-export function listEvents(opts: { before?: number; limit?: number; type?: string; seen?: { seq: number; hash: string } } = {}): EventsPage {
+export function listEvents(opts: {
+  before?: number;
+  limit?: number;
+  type?: string;
+  from?: number;
+  to?: number;
+  q?: string;
+  seen?: { seq: number; hash: string };
+} = {}): EventsPage {
   const { summary, trust, entries } = withAnchor(analyze());
   const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
   const head = entries.reduce((n, e) => Math.max(n, e.seq), 0);
+  const needle = opts.q?.trim().toLowerCase() ?? '';
   const events = entries
-    .filter((e) => (opts.before === undefined || e.seq < opts.before) && (opts.type === undefined || e.type === opts.type))
+    .filter((e) => {
+      if (opts.before !== undefined && e.seq >= opts.before) return false;
+      if (opts.type !== undefined && e.type !== opts.type) return false;
+      if (opts.from !== undefined || opts.to !== undefined) {
+        const ms = Date.parse(e.ts);
+        if (Number.isNaN(ms)) return false;
+        if (opts.from !== undefined && ms < opts.from) return false;
+        if (opts.to !== undefined && ms > opts.to) return false;
+      }
+      if (needle && !matchesEventQuery(e, needle)) return false;
+      return true;
+    })
     .sort((a, b) => b.seq - a.seq)
     .slice(0, limit)
     .map((e) => ({ ...e, trust: trust.get(e.seq) ?? 'recorded_while_locked' as Trust }));

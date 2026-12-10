@@ -515,8 +515,13 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, path: 
     if (limit !== undefined && (limit < 1 || limit > 200)) throw new HttpError(400, 'limit must be between 1 and 200.');
     const type = q.get('type') ?? undefined;
     if (type !== undefined && !/^[a-z][a-z0-9_]{0,63}$/.test(type)) throw new HttpError(400, 'type must be an event type such as "unlocked".');
+    const from = int('from');
+    const to = int('to');
+    if (from !== undefined && to !== undefined && from > to) throw new HttpError(400, 'from must be before or equal to to.');
+    const search = q.get('q') ?? undefined;
+    if (search !== undefined && search.length > 120) throw new HttpError(400, 'Search query must be at most 120 characters.');
     const mark = seenMarker();
-    const page = listEvents({ before: int('before'), limit, type, seen: mark.state === 'ok' ? { seq: mark.seq, hash: mark.hash } : undefined });
+    const page = listEvents({ before: int('before'), limit, type, from, to, q: search, seen: mark.state === 'ok' ? { seq: mark.seq, hash: mark.hash } : undefined });
     // 'mismatch': the marker is fine but the log under it is not (cut back or rewritten), so everything counts as new again.
     return json(res, 200, { ...page, seenState: page.seenMismatch ? 'mismatch' : mark.state });
   }
@@ -553,7 +558,12 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, path: 
     };
     const limit = int('limit');
     if (limit === 0) throw new HttpError(400, 'limit must be at least 1.');
-    return json(res, 200, requestsPage({ proxyId: proxyId ?? undefined, status: status ?? undefined, before: int('before'), limit }));
+    const from = int('from');
+    const to = int('to');
+    if (from !== undefined && to !== undefined && from > to) throw new HttpError(400, 'from must be before or equal to to.');
+    const search = q.get('q') ?? undefined;
+    if (search !== undefined && search.length > 120) throw new HttpError(400, 'Search query must be at most 120 characters.');
+    return json(res, 200, requestsPage({ proxyId: proxyId ?? undefined, status: status ?? undefined, from, to, q: search, before: int('before'), limit }));
   }
 
   if (method === 'GET' && (m = /^\/api\/proxies\/([a-f0-9]+)\/requests$/.exec(path))) {

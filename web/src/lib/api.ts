@@ -388,9 +388,9 @@ export const issueProxy = (input: { credential: string; ttl: string; label?: str
 /** Tightening needs no passphrase; loosening does (the retry in `request` asks). `autoRenew: null` turns it off. */
 export const setProxyLimits = (id: string, patch: { limits?: Limits; autoRenew?: AutoRenewInput | null }) =>
   request<{ proxy: Proxy }>('PATCH', `/api/proxies/${id}/limits`, patch);
-export const getActivity = (q: { proxy?: string; status?: 'ok' | 'refused'; before?: number; limit?: number }) => {
+export const getActivity = (q: { proxy?: string; status?: 'ok' | 'refused'; from?: number; to?: number; q?: string; before?: number; limit?: number }) => {
   const p = new URLSearchParams();
-  for (const [k, v] of Object.entries(q)) if (v !== undefined) p.set(k, String(v));
+  for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== '') p.set(k, String(v));
   return request<ActivityPage>('GET', `/api/requests?${p}`);
 };
 export const renewProxy = (id: string, ttl?: string) =>
@@ -450,7 +450,7 @@ export interface EventsPage {
   unseen: Record<string, number>;
 }
 
-export const getEvents = (q: { type?: string; before?: number; limit?: number } = {}) => {
+export const getEvents = (q: { type?: string; from?: number; to?: number; q?: string; before?: number; limit?: number } = {}) => {
   const p = new URLSearchParams();
   for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== '') p.set(k, String(v));
   return request<EventsPage>('GET', `/api/events?${p}`);

@@ -3,20 +3,29 @@
   import { describeEvent, integrityText, TRUST_HELP, TRUST_LABEL, TYPE_LABEL, viaLabel } from '../../../../../src/eventtext.ts';
   import { getEvents, getPresence } from '../../api.ts';
   import type { EventEntry, EventsPage as Page, PresenceStatus } from '../../api.ts';
+  import { dateBoundsMs } from '../../daterange.ts';
+  import type { DateRangePreset } from '../../daterange.ts';
   import { app } from '../../state.svelte.ts';
   import Badge from '../../components/Badge.svelte';
   import Button from '../../components/Button.svelte';
   import Card from '../../components/Card.svelte';
+  import DateRangeFilter from '../../components/DateRangeFilter.svelte';
   import EmptyState from '../../components/EmptyState.svelte';
+  import Input from '../../components/Input.svelte';
   import Select from '../../components/Select.svelte';
   import Tooltip from '../../components/Tooltip.svelte';
   import NotificationsDrawer from './NotificationsDrawer.svelte';
   import { eventsHash } from './route.ts';
+  import type { EventsFilters } from './route.ts';
 
   interface Props {
     type: string;
+    range: DateRangePreset;
+    from: string;
+    to: string;
+    q: string;
   }
-  let { type }: Props = $props();
+  let { type, range, from, to, q }: Props = $props();
 
   const PAGE = 50;
   const POLL_MS = 5000;
@@ -33,9 +42,11 @@
     getPresence().then((p) => (presence = p), () => {});
   });
 
-  // The filter lives in the URL. `gen` drops answers to old queries.
+  // Filters live in the URL. `gen` drops answers to old queries.
   let gen = 0;
   $effect(() => {
+    const base = { type: type || undefined, q: q.trim() || undefined };
+    const dateRange = { range, from, to };
     const mine = ++gen;
     rows = null;
     info = null;
@@ -46,7 +57,8 @@
 
     const load = async () => {
       try {
-        const r = await getEvents({ type: type || undefined, limit: PAGE });
+        const bounds = dateBoundsMs(dateRange);
+        const r = await getEvents({ ...base, ...bounds, limit: PAGE });
         if (mine !== gen) return;
         failed = null;
         info = r;
@@ -76,7 +88,14 @@
     const mine = gen;
     loadingMore = true;
     try {
-      const r = await getEvents({ type: type || undefined, before: rows[rows.length - 1].seq, limit: PAGE });
+      const bounds = dateBoundsMs({ range, from, to });
+      const r = await getEvents({
+        type: type || undefined,
+        ...bounds,
+        q: q.trim() || undefined,
+        before: rows[rows.length - 1].seq,
+        limit: PAGE,
+      });
       if (mine !== gen) return;
       const seen = new Set(rows.map((x) => x.seq));
       rows = [...rows, ...r.events.filter((x) => !seen.has(x.seq))];
@@ -89,9 +108,24 @@
     }
   }
 
-  const go = (t: string) => {
-    location.hash = eventsHash({ type: t });
+  const go = (f: Partial<EventsFilters>) => {
+    location.hash = eventsHash({ type, range, from, to, q, ...f });
   };
+
+  let searchDraft = $state('');
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    searchDraft = q;
+  });
+  function onSearchInput() {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      const next = searchDraft.trim();
+      if (next !== q) go({ q: next });
+    }, 200);
+  }
+  $effect(() => () => clearTimeout(searchTimer));
+  const filtered = $derived(type !== '' || range !== 'all' || q.trim() !== '');
   const typeOptions = Object.entries(TYPE_LABEL).sort((a, b) => a[1].localeCompare(b[1]));
   const integrity = $derived(info ? integrityText(info.summary) : null);
   // The shared copy (refreshed right after Mark as seen), not this page's poll.
@@ -143,21 +177,31 @@
     </div>
   </div>
   <div class="flex flex-wrap items-end gap-x-4 gap-y-3 border-b border-border px-4 py-3.5">
-    <Select label="Event type" value={type} onchange={(e) => go(e.currentTarget.value)} class="w-full sm:w-64">
+    <Select label="Event type" value={type} onchange={(e) => go({ type: e.currentTarget.value })} class="w-full sm:w-56">
       <option value="">All events</option>
       {#each typeOptions as [value, label] (value)}
         <option {value}>{label}</option>
       {/each}
     </Select>
+    <DateRangeFilter {range} {from} {to} onchange={(next) => go(next)} />
+    <Input
+      label="Search"
+      type="search"
+      bind:value={searchDraft}
+      oninput={onSearchInput}
+      placeholder="Description, type or source"
+      class="w-full sm:w-64"
+      autocomplete="off"
+    />
   </div>
 
   {#if rows === null}
     <p class="px-4 py-10 text-center text-[13px] text-text-muted">Loading…</p>
   {:else if failed && rows.length === 0}
     <EmptyState title="Could not load events" body="{failed} Retrying." />
-  {:else if rows.length === 0 && type}
-    <EmptyState title="No matching events" body="Nothing in the log is of this type.">
-      {#snippet action()}<Button variant="secondary" size="sm" onclick={() => go('')}>Clear filter</Button>{/snippet}
+  {:else if rows.length === 0 && filtered}
+    <EmptyState title="No matching events" body="Nothing in the log fits these filters.">
+      {#snippet action()}<Button variant="secondary" size="sm" onclick={() => (location.hash = eventsHash())}>Clear filters</Button>{/snippet}
     </EmptyState>
   {:else if rows.length === 0}
     <EmptyState title="No events yet" body="Unlocks, failed passphrases, new keys and other security-relevant actions show up here, newest first." />
