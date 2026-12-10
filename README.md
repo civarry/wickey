@@ -594,6 +594,14 @@ Changes made from the CLI show up within 5 seconds. The page loads no external r
   carry an `x-wickey` header (forces a CORS preflight the server never approves). This stops
   web pages in your browser. Programs running as you are stopped by the session requirement and the
   passphrase gate.
+- **Agent grants (`/g/*`).** When an agent needs to mint short-lived keys on its own for subtasks
+  or retries, create a temporary grant (`wickey grant create` or **Give an agent access** in the
+  dashboard; always requires your passphrase, plus presence approval if enabled). The agent gets
+  `WICKEY_GRANT=wg-...` and can call `wickey issue --grant`, `wickey grant status`, `wickey renew --grant`,
+  and `wickey expire --grant` (or `/g/keys` and `/g/status`) strictly inside the credentials, models,
+  key lifetime, key count, RPM, and shared token budget you set. Grants cannot chain, cannot touch
+  other keys or credentials, never outlive their expiry, and stop all child keys immediately on
+  one-click revoke (`wickey grant revoke <name>`).
 - **Terminal prompts** read from the terminal directly (`/dev/tty`, or `CONIN$` on Windows), so they
   work inside `eval "$(wickey env …)"` where stdout is captured.
 

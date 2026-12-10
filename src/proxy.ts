@@ -2,16 +2,18 @@ import { BRAND } from './brand.ts';
 import { classifyBaseUrl, guardOptions, isBlockedError } from './netguard.ts';
 import http from 'node:http';
 import https from 'node:https';
-import { handleManagement } from './api.ts';
+import { handleGrantApi, handleManagement } from './api.ts';
+import { logEvent } from './audit.ts';
 import { checkModel, ensureModels } from './models.ts';
 import { applyUpstreamAuth, upstreamUrl } from './providers.ts';
 import {
-  authorize, getCredential, getCredentialSecret, getUsage, logRequest, recordUsage, renewIfDue, setUsageReporting,
-  type Credential, type Limits, type Proxy,
+  authorize, getCredential, getCredentialSecret, getGrantUsage, getUsage, logRequest, recordUsage, renewIfDue, setUsageReporting, sweepExpiredGrants,
+  type Credential, type Grant, type Limits, type Proxy,
 } from './store.ts';
 import {
-  MAX_INFLIGHT, ResponseMeter, SUPPORTED_ENCODINGS, checkHighWater, formatError, isGenerationPath, isRollbackFlagged, observeUsage,
-  rateLimiter, reservationFor, reservations,
+  MAX_INFLIGHT, ResponseMeter, SUPPORTED_ENCODINGS, checkGrantHighWater, checkHighWater, formatError, isGenerationPath,
+  isGrantRollbackFlagged, isRollbackFlagged, observeGrantUsage, observeUsage,
+  grantReservations, rateLimiter, reservationFor, reservations,
   type ErrorKind, type MeterResult, type RefusalCode,
 } from './metering.ts';
 
@@ -63,7 +65,7 @@ function presentedToken(req: http.IncomingMessage): string | null {
 export { upstreamUrl };
 
 export function createProxyServer(): http.Server {
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     // Anything thrown while handling one request becomes a 500 for that request only; an escaped
     // exception would otherwise leave the client hanging or bring the whole proxy down.
     try {
@@ -73,6 +75,17 @@ export function createProxyServer(): http.Server {
       else res.destroy();
     }
   });
+  // Notify when active grants expire even if no agent request arrives afterward.
+  const sweep = setInterval(() => {
+    logQuietly(() => {
+      for (const g of sweepExpiredGrants()) {
+        logEvent('grant_expired', { grantId: g.id, name: g.name }, 'warn');
+      }
+    });
+  }, 30_000);
+  sweep.unref();
+  server.on('close', () => clearInterval(sweep));
+  return server;
 }
 
 
@@ -81,8 +94,11 @@ interface Ctx {
   res: http.ServerResponse;
   proxy: Proxy;
   credential: Credential;
+  grant: Grant | null;
   limits: Limits;
   limited: boolean;
+  /** True if either the key or its parent grant enforces a token budget. */
+  capped: boolean;
   /** All-models key whose provider list is known: the model is checked against it (strict, like an allowlist). */
   allList: boolean;
   path: string;
@@ -97,8 +113,10 @@ interface Ctx {
   killTimer: NodeJS.Timeout | null;
   accounted: boolean;
   renewChecked: boolean;
-  /** Tokens held back for this request while it runs (capped keys); 0 = nothing held. */
+  /** Tokens held back for this request while it runs (per-key cap); 0 = nothing held. */
   reserved: number;
+  /** Tokens held back against the parent grant's shared budget while this request runs; 0 = nothing held. */
+  grantReserved: number;
   /** Unlimited keys: the request body as seen passing through, for logging the model only. */
   tap: Buffer[] | null;
 }
@@ -133,9 +151,20 @@ function refuse(ctx: Ctx, status: number, kind: ErrorKind, code: RefusalCode, me
     res.end(formatError(ctx.anthropic, kind, code, message));
   }
   // Refused requests are logged but never recorded as usage, so they can't move totals or keep a key alive.
-  logQuietly(() => logRequest({
-    proxyId: ctx.proxy.id, at: ctx.started, model: ctx.model, status, durationMs: Date.now() - ctx.started, refusedReason: code,
-  }));
+  logQuietly(() => {
+    logRequest({
+      proxyId: ctx.proxy.id, at: ctx.started, model: ctx.model, status, durationMs: Date.now() - ctx.started, refusedReason: code,
+    });
+    if (ctx.grant && (code === 'model_not_allowed' || code === 'rate_limit_exceeded' || code === 'token_cap_reached' || code === 'usage_uncountable')) {
+      logEvent('grant_limit_hit', {
+        grantId: ctx.grant.id,
+        name: ctx.grant.name,
+        limit: code,
+        proxyId: ctx.proxy.id,
+        ...(ctx.model ? { model: ctx.model } : {}),
+      }, 'warn');
+    }
+  });
 }
 
 /**
@@ -158,9 +187,14 @@ function maybeRenew(ctx: Ctx, usedTokens: number): void {
 }
 
 function releaseReservation(ctx: Ctx): void {
-  if (!ctx.reserved) return;
-  reservations.release(ctx.proxy.id, ctx.reserved);
-  ctx.reserved = 0;
+  if (ctx.reserved) {
+    reservations.release(ctx.proxy.id, ctx.reserved);
+    ctx.reserved = 0;
+  }
+  if (ctx.grant && ctx.grantReserved) {
+    grantReservations.release(ctx.grant.id, ctx.grantReserved);
+    ctx.grantReserved = 0;
+  }
 }
 
 function modelFromTap(ctx: Ctx): string | null {
@@ -209,6 +243,25 @@ function account(ctx: Ctx, a: Attempt, status: number, result: MeterResult | nul
     if (totals.ok) {
       observeUsage(ctx.proxy.id, totals);
       maybeRenew(ctx, totals.tokensIn + totals.tokensOut);
+    }
+    if (totals.grant) {
+      if (totals.grant.usage.ok) observeGrantUsage(totals.grant.grantId, totals.grant.usage);
+      if (totals.grant.crossed80) {
+        logEvent('grant_budget_80', {
+          grantId: totals.grant.grantId,
+          name: totals.grant.grantName,
+          used: totals.grant.usage.tokensIn + totals.grant.usage.tokensOut,
+          budget: totals.grant.tokenBudget,
+        }, 'warn');
+      }
+      if (totals.grant.reachedBudget) {
+        logEvent('grant_limit_hit', {
+          grantId: totals.grant.grantId,
+          name: totals.grant.grantName,
+          limit: 'token_budget',
+          proxyId: ctx.proxy.id,
+        }, 'warn');
+      }
     }
     logRequest({
       proxyId: ctx.proxy.id, at: ctx.started, model: modelFromTap(ctx), status, tokensIn, tokensOut, durationMs: Date.now() - ctx.started,
@@ -382,6 +435,7 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse): void {
     return;
   }
   if (handleManagement(req, res)) return;
+  if (handleGrantApi(req, res)) return;
 
   const match = ROUTE.exec(req.url ?? '');
   if (!match) return sendError(res, 404, 'Unknown route. Proxy URLs look like /p/<proxy-id>/...');
@@ -389,6 +443,9 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse): void {
 
   const result = authorize(proxyId, presentedToken(req));
   if (!result.ok) {
+    if (result.expiredGrant) {
+      logQuietly(() => logEvent('grant_expired', { grantId: result.expiredGrant!.id, name: result.expiredGrant!.name }, 'warn'));
+    }
     if (!result.code) return sendError(res, result.status, result.message);
     // A record that went back to an older version: same body shape as other refusals, and logged.
     const started = Date.now();
@@ -418,20 +475,21 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse): void {
   headers.host = target.host;
   applyUpstreamAuth(headers, result.credential.authStyle, secret);
 
-  const { proxy, credential } = result;
+  const { proxy, credential, grant } = result;
   const limits = proxy.limits;
-  const limited = limits.models !== null || limits.rpm !== null || limits.tokenCap !== null;
+  const capped = limits.tokenCap !== null || (grant?.tokenBudget ?? null) !== null;
+  const limited = limits.models !== null || limits.rpm !== null || capped;
   const ctx: Ctx = {
-    req, res, proxy, credential, limits, limited, allList: false, path, target, headers, started: Date.now(), model: null,
+    req, res, proxy, credential, grant, limits, limited, capped, allList: false, path, target, headers, started: Date.now(), model: null,
     anthropic: credential.provider === 'anthropic' || path.endsWith('/messages'),
-    upstream: null, clientClosed: false, upRes: null, killTimer: null, accounted: false, renewChecked: false, reserved: 0, tap: limited ? null : [],
+    upstream: null, clientClosed: false, upRes: null, killTimer: null, accounted: false, renewChecked: false, reserved: 0, grantReserved: 0, tap: limited ? null : [],
   };
   // If the client disconnects mid-stream, stop paying for tokens nobody will read.
   res.on('close', () => {
     ctx.clientClosed = true;
     if (res.writableFinished) return;
-    if (limits.tokenCap === null) return void ctx.upstream?.destroy();
-    // Capped key: do not cancel upstream. A client could otherwise hang up before the usage chunk
+    if (!ctx.capped) return void ctx.upstream?.destroy();
+    // Capped key (or budgeted grant): do not cancel upstream. A client could otherwise hang up before the usage chunk
     // and the request would never count. Trade-off: the provider may finish generating a reply nobody
     // reads, which costs those tokens, but that is what makes the cap enforceable.
     ctx.upRes?.resume();
@@ -498,6 +556,19 @@ function admit(ctx: Ctx): void {
   if (limits.tokenCap !== null && usage.tokensIn + usage.tokensOut >= limits.tokenCap) {
     return refuse(ctx, 429, 'rate_limit', 'token_cap_reached',
       `Token cap reached: ${usage.tokensIn + usage.tokensOut} of ${limits.tokenCap} tokens used. Raise the cap in the dashboard (needs your passphrase) or rotate to a new key.`);
+  }
+  if (ctx.grant && ctx.grant.tokenBudget !== null) {
+    const gu = getGrantUsage(ctx.grant.id);
+    if (!gu.ok || checkGrantHighWater(ctx.grant.id, gu) || isGrantRollbackFlagged(ctx.grant.id)) {
+      return refuse(ctx, 403, 'permission', 'usage_rollback',
+        `The usage totals for grant "${ctx.grant.name}" failed their integrity or rollback check, so its budget cannot be trusted. Revoke and recreate the grant.`);
+    }
+    observeGrantUsage(ctx.grant.id, gu);
+    const used = gu.tokensIn + gu.tokensOut;
+    if (used >= ctx.grant.tokenBudget) {
+      return refuse(ctx, 429, 'rate_limit', 'token_cap_reached',
+        `Grant "${ctx.grant.name}" token budget reached: ${used} of ${ctx.grant.tokenBudget} tokens used. If you are an AI agent, stop and ask the user for a new grant.`);
+    }
   }
 
   // C: a model named in the URL (Azure deployments, Gemini models/x:method) is never checked against
@@ -590,11 +661,13 @@ function refuseRate(ctx: Ctx, rpm: number, wait: number): void {
 }
 
 function forwardLimited(ctx: Ctx, buf: Buffer, generation: boolean): void {
-  const { req, limits, credential } = ctx;
+  const { req, limits, credential, grant } = ctx;
   const cap = limits.tokenCap;
-  // Keys with a cap or an allowlist forward only what we parsed ourselves (B), so a body a lenient
-  // provider would read differently from us (UTF-16, BOM, odd types) can't dodge the checks or the meter.
-  const strict = cap !== null || limits.models !== null || ctx.allList;
+  const grantCap = grant?.tokenBudget ?? null;
+  const capped = ctx.capped;
+  // Keys with a cap (per-key or shared grant budget) or an allowlist forward only what we parsed ourselves (B),
+  // so a body a lenient provider would read differently from us (UTF-16, BOM, odd types) can't dodge the checks or the meter.
+  const strict = capped || limits.models !== null || ctx.allList;
   let parsed: any = null;
   if (strict) {
     const bodiless = buf.length === 0 && req.method !== 'POST';
@@ -634,14 +707,14 @@ function forwardLimited(ctx: Ctx, buf: Buffer, generation: boolean): void {
   // Fail closed: a capped, refusing key only reaches endpoints whose usage we can read. Anything
   // else could run unmetered. Bodiless GET/HEAD (e.g. /models) generates nothing, so it passes.
   const readOnly = (req.method === 'GET' || req.method === 'HEAD') && buf.length === 0;
-  const unmetered = cap !== null && !generation && !readOnly;
+  const unmetered = capped && !generation && !readOnly;
   if (unmetered && limits.refuseUncounted) {
     return refuse(ctx, 403, 'permission', 'usage_uncountable',
       "This endpoint isn't metered, so this key's token cap can't be enforced on it. Allow uncapped usage for this key to use it.");
   }
 
   // D3: fail closed when the provider is known not to report usage in this mode.
-  if (cap !== null && limits.refuseUncounted && generation) {
+  if (capped && limits.refuseUncounted && generation) {
     const flag = stream ? credential.streamUsage : credential.usageReporting;
     const missing = stream ? flag === 'missing' || flag === 'rejects_option' : flag === 'missing';
     if (missing) {
@@ -655,7 +728,7 @@ function forwardLimited(ctx: Ctx, buf: Buffer, generation: boolean): void {
   // the credential, and an error naming stream_options is then always about our option.
   let injected = false;
   let retryBody: Buffer | null = null;
-  if (cap !== null && stream && ctx.path.endsWith('/completions') && credential.streamUsage !== 'rejects_option') {
+  if (capped && stream && ctx.path.endsWith('/completions') && credential.streamUsage !== 'rejects_option') {
     const { stream_options: _dropped, ...without } = parsed;
     retryBody = Buffer.from(JSON.stringify(without));
     parsed.stream_options = { include_usage: true };
@@ -671,7 +744,7 @@ function forwardLimited(ctx: Ctx, buf: Buffer, generation: boolean): void {
     delete ctx.headers['content-encoding'];
   }
   // H: only ask for encodings the meter can undo, whatever the client offered.
-  if (cap !== null) ctx.headers['accept-encoding'] = SUPPORTED_ENCODINGS;
+  if (capped) ctx.headers['accept-encoding'] = SUPPORTED_ENCODINGS;
 
   // D: a cap is checked against recorded usage, so requests still running must be counted too.
   // Everything from here to send() is synchronous, so parallel requests can't slip through together.
@@ -694,15 +767,39 @@ function forwardLimited(ctx: Ctx, buf: Buffer, generation: boolean): void {
           : `Token cap nearly reached: ${usedNow} of ${cap} tokens used, and the remaining budget is reserved by requests in flight. Try again when they finish.`);
     }
   }
+  if (grant && grantCap !== null) {
+    const gHeld = grantReservations.state(grant.id);
+    if (gHeld.count >= MAX_INFLIGHT) {
+      return refuse(ctx, 429, 'rate_limit', 'rate_limit_exceeded',
+        `Too many requests in flight for grant "${grant.name}": at most ${MAX_INFLIGHT} at a time across all its keys. Wait for one to finish and try again.`);
+    }
+    const gNow = getGrantUsage(grant.id);
+    if (!gNow.ok || checkGrantHighWater(grant.id, gNow) || isGrantRollbackFlagged(grant.id)) {
+      return refuse(ctx, 403, 'permission', 'usage_rollback',
+        `The usage totals for grant "${grant.name}" failed their integrity check, so its budget cannot be trusted. Revoke and recreate the grant.`);
+    }
+    const gUsed = gNow.tokensIn + gNow.tokensOut;
+    if (gUsed + gHeld.tokens >= grantCap) {
+      return refuse(ctx, 429, 'rate_limit', 'token_cap_reached',
+        gUsed >= grantCap
+          ? `Grant "${grant.name}" token budget reached: ${gUsed} of ${grantCap} tokens used. If you are an AI agent, stop and ask the user for a new grant.`
+          : `Grant "${grant.name}" token budget nearly reached: ${gUsed} of ${grantCap} tokens used, and the remaining budget is reserved by requests in flight. Try again when they finish.`);
+    }
+  }
 
   // Counted only now that the request will really be forwarded.
   if (limits.rpm !== null) {
     const wait = rateLimiter.take(ctx.proxy.id, limits.rpm, Date.now());
     if (wait) return refuseRate(ctx, limits.rpm, wait);
   }
+  const est = capped ? reservationFor(parsed) : 0;
   if (cap !== null) {
-    ctx.reserved = reservationFor(parsed);
-    reservations.reserve(ctx.proxy.id, ctx.reserved);
+    ctx.reserved = est;
+    reservations.reserve(ctx.proxy.id, est);
+  }
+  if (grant && grantCap !== null) {
+    ctx.grantReserved = est;
+    grantReservations.reserve(grant.id, est);
   }
   send(ctx, { body, generation, injected, retryBody, isRetry: false, unmetered, controlled: strict && !!parsed });
 }

@@ -10,8 +10,8 @@ dependencies.
 | --- | --- |
 | `bin/wickey.js` | Entry point; imports `dist/cli.js` in the published package (compiled on pack), `src/cli.ts` in a checkout |
 | `src/cli.ts` | Commands. Read-only ones read SQLite; state changes call the running proxy's API |
-| `src/proxy.ts` | HTTP server: `/health`, then the dashboard and API, then `/p/<id>/...` forwarding |
-| `src/api.ts` | Dashboard page and `/api/*`, with Host, Origin and header checks |
+| `src/proxy.ts` | HTTP server: `/health`, then the dashboard and `/api/*`, then `/g/*` agent grant endpoints, then `/p/<id>/...` forwarding (plus a 30s expiry sweep for grant notifications) |
+| `src/api.ts` | Dashboard page, `/api/*` (with Host, Origin, custom header and session checks), and `/g/*` agent grant endpoints (`Authorization: Bearer wg-...`, loopback Host, rejects `Origin`) |
 | `src/session.ts` | Setup, unlock, sign-in, in-memory sessions, grace period, `requireAuth`, wrong-passphrase throttle |
 | `src/vault.ts` | Encrypted `vault.json`, the in-memory keys, row-signing HMAC |
 | `src/presence.ts`, `native/presence.swift` | Presence mode, macOS: builds and signs the Secure Enclave helper (`buildHelper`), `probe`, `verifyHelper` (hash check before every use), `createKey` / `useKey` / `deleteKey`, the prompt wording `presenceReason`. Everything through `execFile` with argument arrays; `setPresenceDeps` injects a fake helper for tests |
@@ -19,8 +19,8 @@ dependencies.
 | `src/events.ts` | Security event log (`events.log`): hash-chained, MAC-authenticated JSON Lines, `verifyLog`, `listEvents`, `checkpoint`, the anchor (`checkAnchor`, `guardAnchor`). `src/keychain.ts` is the macOS Keychain backend (injectable via `setKeychain`). `src/audit.ts` is the call-site helper (`logEvent`, the `via` label); session.ts and api.ts emit the events |
 | `src/eventtext.ts` | Plain-words wording for events (`describeEvent`, trust labels, integrity text, banner buckets `bannerKey`/`summarizeUnseen`). Pure, imported by the CLI, the server and the dashboard so they cannot disagree |
 | `src/notify.ts` | Desktop notifications for security events: `Notifier` backends (macOS `osascript`, Linux `notify-send`), per-type switches (signed `notification_settings` row), coalescing. Called from `appendEvent` |
-| `src/store.ts` | SQLite (`node:sqlite`): credentials, proxies, usage totals, request log, row signatures, issue/renew/rotate, limits, auto-renew |
-| `src/metering.ts` | Usage parsing (JSON and SSE, OpenAI and Anthropic shapes), the decoded response side copy, rate limiter, in-flight reservations, usage high-water marks, error bodies in OpenAI or Anthropic format |
+| `src/store.ts` | SQLite (`node:sqlite`): credentials, grants, grant usage, proxies, usage totals, request log, row signatures, issue/renew/rotate, limits, auto-renew, atomic grant minting |
+| `src/metering.ts` | Usage parsing (JSON and SSE, OpenAI and Anthropic shapes), the decoded response side copy, rate limiter, per-proxy and per-grant in-flight reservations, proxy and grant usage high-water marks, error bodies in OpenAI or Anthropic format |
 | `src/prompt.ts` | Hidden passphrase prompt (and a visible one for confirmations) via `/dev/tty` or `CONIN$` |
 | `src/reset.ts` | `wickey reset`: read-only plan (counts), proxy-running check, deletion of vault and DB files. CLI only |
 | `src/netguard.ts` | Destination rules for base URLs: classification at save time, plus the `lookup` guard that validates what a name resolves to at connect time (used by `proxy.ts` and `models.ts`) |

@@ -30,6 +30,8 @@ export const BRAND = {
 
   /** Proxy key prefix. Stored tokens are hashes of the whole token, so the prefix is only for display and generation. */
   keyPrefix: 'sk-wick-',
+  /** Agent grant token prefix. Distinct from keyPrefix so grants and proxy keys are never interchangeable. */
+  grantPrefix: 'wg-',
   /** Header the dashboard and CLI send to the management API (CSRF guard). */
   requestHeader: 'x-wickey',
   /** `error.type` in JSON errors the proxy itself returns. */

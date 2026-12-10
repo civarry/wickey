@@ -130,6 +130,7 @@ export type PresenceAction =
   | 'change passphrase'
   | 'turn off presence'
   | 'turn off a notification'
+  | 'create grant'
   | 'repair presence';
 
 /** Exact wording of the system prompt, e.g. "Wickey: unlock vault (dashboard)". */

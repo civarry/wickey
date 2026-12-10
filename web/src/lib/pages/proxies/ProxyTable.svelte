@@ -1,6 +1,12 @@
 <script lang="ts">
   import type { SvelteSet } from 'svelte/reactivity';
+  import ShieldOff from '@lucide/svelte/icons/shield-off';
+  import { Cancelled, revokeGrant } from '../../api.ts';
+  import type { Grant, Proxy } from '../../api.ts';
   import { app } from '../../state.svelte.ts';
+  import { compact } from '../../util.ts';
+  import Badge from '../../components/Badge.svelte';
+  import Button from '../../components/Button.svelte';
   import Card from '../../components/Card.svelte';
   import EmptyState from '../../components/EmptyState.svelte';
   import Input from '../../components/Input.svelte';
@@ -34,9 +40,38 @@
     all.filter(
       (p) =>
         (filter === 'all' || app.statusOf(p) === filter) &&
-        (!q || [p.label, p.id, p.credentialName].some((v) => v && v.toLowerCase().includes(q))),
+        (!q || [p.label, p.id, p.credentialName, p.grantName].some((v) => v && v.toLowerCase().includes(q))),
     ),
   );
+  // Group grant-minted keys under their grant while keeping direct keys at the top.
+  const directList = $derived(list.filter((p) => !p.grantId));
+  const grantGroups = $derived.by(() => {
+    const byId = new Map<string, { grant: Grant | null; name: string; proxies: Proxy[] }>();
+    for (const p of list) {
+      if (!p.grantId) continue;
+      let g = byId.get(p.grantId);
+      if (!g) {
+        const found = app.grants.find((x) => x.id === p.grantId) ?? null;
+        g = { grant: found, name: found?.name ?? p.grantName ?? p.grantId, proxies: [] };
+        byId.set(p.grantId, g);
+      }
+      g.proxies.push(p);
+    }
+    return [...byId.values()];
+  });
+  let revokingGrantId = $state<string | null>(null);
+  async function revokeGroup(g: Grant) {
+    revokingGrantId = g.id;
+    try {
+      const res = await revokeGrant(g.id);
+      await app.refresh();
+      app.toast(`Grant "${g.name}" revoked`, res.revokedKeys > 0 ? `${res.revokedKeys} active key${res.revokedKeys === 1 ? '' : 's'} stopped immediately.` : 'This grant can no longer be used.');
+    } catch (err) {
+      if (!(err instanceof Cancelled)) app.toast('Revoke failed', (err as Error).message);
+    } finally {
+      revokingGrantId = null;
+    }
+  }
   const options = $derived([
     { value: 'all', label: `All ${counts.all}` },
     { value: 'active', label: `Active ${counts.active}` },
@@ -95,8 +130,38 @@
             {/each}
           </tr>
         </thead>
-        {#each list as p (p.id)}
+        {#each directList as p (p.id)}
           <ProxyRow proxy={p} open={open.has(p.id)} ontoggle={() => toggle(p.id)} onopen={() => open.add(p.id)} freshKey={keys[p.id] ?? null} onkey={(t) => onkey(p.id, t)} onclosekey={() => onclosekey(p.id)} />
+        {/each}
+        {#each grantGroups as group (group.grant?.id ?? group.name)}
+          {@const g = group.grant}
+          {@const gStatus = g ? app.grantStatusOf(g) : 'expired'}
+          {@const gUsed = g ? g.usage.tokensIn + g.usage.tokensOut : 0}
+          <tbody class="border-b border-border bg-surface-2/50">
+            <tr>
+              <td colspan="8" class="p-0">
+                <div class="sticky left-0 flex w-[100cqw] flex-wrap items-center justify-between gap-2 px-4 py-2">
+                  <div class="flex flex-wrap items-center gap-2 text-xs">
+                    <span class="font-semibold text-text">Grant: {group.name}</span>
+                    {#if g}
+                      <Badge status={gStatus === 'revoked' ? 'neutral' : gStatus} label={gStatus === 'revoked' ? 'Revoked' : undefined} />
+                      <span class="text-text-muted">{g.usage.keysCreated}/{g.maxKeys} keys</span>
+                      <span class="text-text-muted">·</span>
+                      <span class="text-text-muted">{g.tokenBudget !== null ? `${compact(gUsed)}/${compact(g.tokenBudget)} tok` : `${compact(gUsed)} tok`}</span>
+                    {/if}
+                  </div>
+                  {#if g && gStatus === 'active'}
+                    <Button variant="danger" size="sm" busy={revokingGrantId === g.id} busyLabel="Revoking…" onclick={() => revokeGroup(g)}>
+                      <ShieldOff size={13} aria-hidden="true" />Revoke grant
+                    </Button>
+                  {/if}
+                </div>
+              </td>
+            </tr>
+          </tbody>
+          {#each group.proxies as p (p.id)}
+            <ProxyRow proxy={p} open={open.has(p.id)} ontoggle={() => toggle(p.id)} onopen={() => open.add(p.id)} freshKey={keys[p.id] ?? null} onkey={(t) => onkey(p.id, t)} onclosekey={() => onclosekey(p.id)} />
+          {/each}
         {/each}
       </table>
     </div>

@@ -94,7 +94,8 @@ export function redact(line: string): string {
   return line
     .replace(/\b(authorization|proxy-authorization|x-api-key|api-key)\b(["']?\s*[:=]\s*["']?)[^\s"',;]*(?:\s+[^\s"',;]+)?/gi, '$1$2[hidden]')
     .replace(/\bBearer\s+[^\s"',;]+/gi, 'Bearer [hidden]')
-    .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, 'sk-[hidden]');
+    .replace(/\bsk-[A-Za-z0-9_-]{6,}/g, 'sk-[hidden]')
+    .replace(/\bwg-[A-Za-z0-9_-]{6,}/g, 'wg-[hidden]');
 }
 
 // Redact first, then cut: truncating first could leave half a key in view.

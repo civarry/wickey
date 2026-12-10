@@ -74,6 +74,8 @@ export interface RequestLogEntry {
 export interface ActivityEntry extends RequestLogEntry {
   proxyId: string;
   proxyLabel: string | null;
+  grantId: string | null;
+  grantName: string | null;
 }
 
 export interface ActivityPage {
@@ -82,12 +84,68 @@ export interface ActivityPage {
   nextBefore: number | null;
 }
 
+export type GrantStatus = 'active' | 'expired' | 'revoked';
+
+export interface GrantUsage {
+  keysCreated: number;
+  requests: number;
+  tokensIn: number;
+  tokensOut: number;
+  uncounted: number;
+  firstUsedAt: number | null;
+  lastUsedAt: number | null;
+  warned80: boolean;
+  expiredNotified: boolean;
+  ok: boolean;
+}
+
+export interface Grant {
+  id: string;
+  name: string;
+  maskedToken: string;
+  credentialIds: string[];
+  credentialNames: string[];
+  allowedModels: string[] | null;
+  maxKeyTtlSeconds: number;
+  maxKeys: number;
+  tokenBudget: number | null;
+  rpm: number | null;
+  refuseUncounted: boolean;
+  createdAt: number;
+  expiresAt: number;
+  revokedAt: number | null;
+  status: GrantStatus;
+  usage: GrantUsage;
+  integrityOk: boolean;
+  rollbackFlagged: boolean;
+}
+
+export interface CreateGrantInput {
+  name: string;
+  credentials: string[];
+  ttl: string;
+  maxKeyTtl: string;
+  maxKeys: number;
+  models: string[] | null;
+  tokenBudget: number | null;
+  rpm: number | null;
+  refuseUncounted: boolean;
+}
+
+/** The only response carrying a full `wg-...` token. Keep it in drawer state, never in app state. */
+export interface IssuedGrantResponse {
+  grant: Grant;
+  token: string;
+}
+
 export interface Proxy {
   id: string;
   label: string | null;
   credentialId: string;
   credentialName: string;
   provider: string;
+  grantId: string | null;
+  grantName: string | null;
   ttlSeconds: number;
   createdAt: number;
   expiresAt: number;
@@ -154,6 +212,7 @@ export type Providers = Record<string, ProviderPreset>;
 export interface AppState {
   credentials: Credential[];
   proxies: Proxy[];
+  grants: Grant[];
   providers: Providers;
   defaultTtlSeconds: number;
   proxyOrigin: string;
@@ -340,6 +399,20 @@ export const rotateProxy = (id: string, ttl?: string) =>
   request<IssuedProxyResponse>('POST', `/api/proxies/${id}/rotate`, ttl ? { ttl } : {});
 export const expireProxy = (id: string) => request<{ proxy: Proxy }>('POST', `/api/proxies/${id}/expire`, {});
 export const deleteProxy = (id: string) => request<{ ok: true }>('DELETE', `/api/proxies/${id}`);
+
+/** Creating a grant always asks for the passphrase (and presence approval when on), never riding on grace. */
+export const createGrant = (input: CreateGrantInput) =>
+  request<IssuedGrantResponse>(
+    'POST',
+    '/api/grants',
+    input,
+    'Needed to create an agent grant. A grant lets an agent mint its own short-lived keys within the limits you choose.',
+    { reason: 'Wickey: create grant (dashboard)', just: 'created an agent grant' },
+  );
+export const revokeGrant = (id: string) =>
+  request<{ grant: Grant; revokedKeys: number }>('POST', `/api/grants/${encodeURIComponent(id)}/revoke`, {});
+export const deleteGrant = (id: string) =>
+  request<{ ok: true }>('DELETE', `/api/grants/${encodeURIComponent(id)}`);
 
 /** Uses the stored key upstream, so it can answer 409 when locked. Never mints anything. */
 export const getModels = (name: string) => request<ModelList>('GET', `/api/credentials/${encodeURIComponent(name)}/models`);

@@ -125,6 +125,10 @@ const ROUTES: [string, string][] = [
   ['POST', '/api/proxies/abcd1234/rotate'],
   ['POST', '/api/proxies/abcd1234/expire'],
   ['DELETE', '/api/proxies/abcd1234'],
+  ['GET', '/api/grants'],
+  ['POST', '/api/grants'],
+  ['POST', '/api/grants/abcd1234/revoke'],
+  ['DELETE', '/api/grants/abcd1234'],
   ['GET', '/api/nothing-here'],
 ];
 // /api/lock is open on purpose (it only ends the grace period); see PUBLIC_ROUTES in src/api.ts.

@@ -251,6 +251,7 @@ export function appendEvent(type: string, data: EventData = {}, opts: { signed?:
   for (const [k, v] of Object.entries(data)) {
     if (SECRET_KEY.test(k)) throw new Error(`Event data must not carry "${k}": log ids and names only.`);
     if (typeof v === 'string' && v.startsWith('sk-wick-')) throw new Error('Event data must not carry a proxy key.');
+    if (typeof v === 'string' && v.startsWith('wg-')) throw new Error('Event data must not carry a grant token.');
   }
   const canSign = opts.signed !== false && isUnlocked();
   // Anchor first: a checkpoint would sign whatever unsigned chain is there. tamper_detected skips

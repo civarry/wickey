@@ -329,6 +329,8 @@ export class Reservations {
 }
 
 export const reservations = new Reservations();
+/** Shared in-flight token reservations per grant across all of its minted keys. */
+export const grantReservations = new Reservations();
 
 // ---- High-water mark (D7) ----
 
@@ -364,6 +366,54 @@ export function observeUsage(proxyId: string, t: Counters): void {
     requests: Math.max(hw.requests, t.requests), tokensIn: Math.max(hw.tokensIn, t.tokensIn),
     tokensOut: Math.max(hw.tokensOut, t.tokensOut), uncounted: Math.max(hw.uncounted, t.uncounted),
   });
+}
+
+// ---- Grant high-water mark ----
+
+export interface GrantCounters extends Counters {
+  keysCreated: number;
+}
+const grantHighWater = new Map<string, GrantCounters>();
+const grantFlagged = new Set<string>();
+
+export function flagGrantRollback(grantId: string): void {
+  grantFlagged.add(grantId);
+}
+
+export function isGrantRollbackFlagged(grantId: string): boolean {
+  return grantFlagged.has(grantId);
+}
+
+export function checkGrantHighWater(grantId: string, t: GrantCounters): boolean {
+  const hw = grantHighWater.get(grantId);
+  if (!hw || grantFlagged.has(grantId)) return false;
+  if (
+    t.keysCreated < hw.keysCreated
+    || t.requests < hw.requests
+    || t.tokensIn < hw.tokensIn
+    || t.tokensOut < hw.tokensOut
+    || t.uncounted < hw.uncounted
+  ) {
+    grantFlagged.add(grantId);
+    return true;
+  }
+  return false;
+}
+
+export function observeGrantUsage(grantId: string, t: GrantCounters): void {
+  const hw = grantHighWater.get(grantId) ?? { keysCreated: 0, requests: 0, tokensIn: 0, tokensOut: 0, uncounted: 0 };
+  grantHighWater.set(grantId, {
+    keysCreated: Math.max(hw.keysCreated, t.keysCreated),
+    requests: Math.max(hw.requests, t.requests),
+    tokensIn: Math.max(hw.tokensIn, t.tokensIn),
+    tokensOut: Math.max(hw.tokensOut, t.tokensOut),
+    uncounted: Math.max(hw.uncounted, t.uncounted),
+  });
+}
+
+export function clearGrantTracking(grantId: string): void {
+  grantHighWater.delete(grantId);
+  grantFlagged.delete(grantId);
 }
 
 // ---- Error bodies in the client's own format ----

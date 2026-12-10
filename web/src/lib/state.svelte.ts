@@ -1,6 +1,6 @@
 import * as api from './api.ts';
 import { ApiError } from './api.ts';
-import type { AppState, EventsPage, ModelList, Proxy, SessionStatus } from './api.ts';
+import type { AppState, EventsPage, Grant, GrantStatus, ModelList, Proxy, SessionStatus } from './api.ts';
 
 export type ProxyView = 'active' | 'expired';
 
@@ -71,6 +71,7 @@ class AppStore {
 
   credentials = $derived(this.data?.credentials ?? []);
   proxies = $derived(this.data?.proxies ?? []);
+  grants = $derived(this.data?.grants ?? []);
   session = $derived(this.data?.session ?? null);
   /** Presence mode is on: unlock, passphrase change and turning an alert off wait for an approval on this Mac. */
   presenceOn = $derived((this.data ? this.data.session.presence : this.gateStatus?.presence) === true);
@@ -87,6 +88,9 @@ class AppStore {
 
   /** Expired once the server says so, or once the clock passes expiresAt between polls. */
   statusOf = (p: Proxy): ProxyView => (p.status === 'expired' || this.now >= p.expiresAt ? 'expired' : 'active');
+
+  grantStatusOf = (g: Grant): GrantStatus =>
+    (g.status === 'revoked' ? 'revoked' : g.status === 'expired' || this.now >= g.expiresAt ? 'expired' : 'active');
 
   baseUrlOf = (p: Proxy): string => `${this.data?.proxyOrigin ?? ''}/p/${p.id}`;
 

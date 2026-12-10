@@ -138,7 +138,12 @@
         <ChevronRight size={16} aria-hidden="true" class="transition-transform {open ? 'rotate-90' : ''}" />
       </Button>
     </td>
-    <td class="max-w-36 px-2 py-2"><Tooltip text={name} block><p class="truncate text-sm font-medium">{name}</p></Tooltip></td>
+    <td class="max-w-44 px-2 py-2">
+      <Tooltip text={name} block><p class="truncate text-sm font-medium">{name}</p></Tooltip>
+      {#if proxy.grantName}
+        <p class="truncate text-xs text-text-muted">via grant {proxy.grantName}</p>
+      {/if}
+    </td>
     <td class="px-2 py-2">
       <span class="inline-flex items-center gap-1 font-mono text-[13px] text-text-muted">
         {proxy.id}

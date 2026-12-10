@@ -148,6 +148,7 @@ const APPROVAL_ACTION: Record<string, string> = {
   'turn on presence': 'turn on presence mode',
   'turn off presence': 'turn off presence mode',
   'turn off a notification': 'turn off a notification',
+  'create grant': 'create an agent grant',
   'repair presence': 'repair presence mode',
 };
 const REVIEW = `review what happened with ${cmd('events')} or the Events page of the dashboard`;
@@ -313,6 +314,79 @@ const SPECS: Record<string, Spec> = {
       next: `run ${cmd(`notifications on ${clip(e.data.type, 32)}`)} and change your passphrase with ${cmd('passphrase')}`,
       subject: clip(e.data.type, 32),
     }),
+  },
+  grant_created: {
+    label: 'An agent grant was created',
+    noun: 'grants created',
+    describe: (e) => {
+      const name = clip(e.data.name) || 'unnamed';
+      return {
+        text: `Agent grant "${name}" was created from ${from(e)}.`,
+        next: `revoke it with ${cmd(`grant revoke ${name}`)} and change your passphrase with ${cmd('passphrase')}`,
+        subject: clip(e.data.grantId, 32) || name,
+      };
+    },
+  },
+  grant_first_used: {
+    label: 'An agent grant was used for the first time',
+    noun: 'grant first uses',
+    describe: (e) => {
+      const name = clip(e.data.name) || 'unnamed';
+      return {
+        text: `Agent grant "${name}" created its first proxy key.`,
+        next: `revoke it with ${cmd(`grant revoke ${name}`)}`,
+        subject: clip(e.data.grantId, 32) || name,
+      };
+    },
+  },
+  grant_budget_80: {
+    label: 'An agent grant used 80% of its token budget',
+    noun: 'grant budget warnings',
+    describe: (e) => {
+      const name = clip(e.data.name) || 'unnamed';
+      return {
+        text: `Agent grant "${name}" reached 80% of its token budget.`,
+        next: `check usage in the dashboard or revoke it with ${cmd(`grant revoke ${name}`)}`,
+        subject: clip(e.data.grantId, 32) || name,
+      };
+    },
+  },
+  grant_limit_hit: {
+    label: 'An agent grant hit a limit',
+    noun: 'grant limit hits',
+    describe: (e) => {
+      const name = clip(e.data.name) || 'unnamed';
+      const why = clip(e.data.limit, 32);
+      return {
+        text: `Agent grant "${name}" hit a limit${why ? ` (${why})` : ''}.`,
+        next: `check Activity or revoke it with ${cmd(`grant revoke ${name}`)}`,
+        subject: clip(e.data.grantId, 32) || name,
+      };
+    },
+  },
+  grant_revoked: {
+    label: 'An agent grant was revoked',
+    noun: 'grants revoked',
+    describe: (e) => {
+      const name = clip(e.data.name) || 'unnamed';
+      return {
+        text: `Agent grant "${name}" was revoked from ${from(e)}.`,
+        next: REVIEW,
+        subject: clip(e.data.grantId, 32) || name,
+      };
+    },
+  },
+  grant_expired: {
+    label: 'An agent grant expired',
+    noun: 'grants expired',
+    describe: (e) => {
+      const name = clip(e.data.name) || 'unnamed';
+      return {
+        text: `Agent grant "${name}" expired and its keys stopped working.`,
+        next: REVIEW,
+        subject: clip(e.data.grantId, 32) || name,
+      };
+    },
   },
 };
 

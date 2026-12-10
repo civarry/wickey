@@ -1,5 +1,5 @@
 import { parseArgs } from 'node:util';
-import { BRAND } from './brand.ts';
+import { BRAND, envVar } from './brand.ts';
 import { config } from './config.ts';
 import { parseModelsFlag } from './models.ts';
 import { PROVIDERS, isProvider } from './providers.ts';
@@ -16,7 +16,7 @@ import { PresenceRefused, disablePresenceMode, enablePresenceMode, presenceStatu
 import { runSetup } from './setup.ts';
 import { eventLine, integrityText, TYPE_LABEL } from './eventtext.ts';
 import { currentNotifier } from './notify.ts';
-import { getProxy, listCredentials, listProxies, type Limits, type Proxy } from './store.ts';
+import { getProxy, listCredentials, listGrants, listProxies, type Grant, type Limits, type Proxy } from './store.ts';
 import { DEFAULT_TTL_SECONDS, formatDuration, parseTtl } from './ttl.ts';
 import { MIN_PASSPHRASE, WrongPassphraseError, vaultExists } from './vault.ts';
 
@@ -109,8 +109,23 @@ Proxies (temporary base URL + key)
   renew <id> [--ttl <t>] Restart the timer, keeping the same key
   rotate <id> [--ttl <t>] [--env | --powershell | --json]
                          Replace the key (shown once) and restart the timer; the old key stops working now
-  expire <id>            End a proxy now, as if its time ran out
+  expire <id> [--grant]  End a proxy now, as if its time ran out (--grant uses ${BRAND.envPrefix}GRANT)
   delete <id>            Remove a proxy
+
+Agent grants (let an agent mint its own short-lived keys within limits you set)
+  grant create <name> --credential <c1>[,<c2>...] [--ttl 1h] [--key-ttl 10m]
+        [--max-keys 20] [--budget 500k] [--models all|a,b] [--rpm 30] [--allow-uncapped] [--json]
+                         Create an agent grant (asks for passphrase, plus presence approval if on).
+                         Prints ${BRAND.envPrefix}GRANT=wg-... once; never stored in plain text.
+  grant list             List agent grants with status, keys created, shared token budget and expiry
+  grant revoke <name>    Revoke a grant and stop every key it created immediately
+  grant delete <name>    Remove a grant and its keys
+  grant status [--json]  Show this grant's keys, usage and remaining budget (uses ${BRAND.envPrefix}GRANT)
+  issue --grant [<cred>] [--ttl <t>] [--name <label>] [--models ...] [--rpm N] [--max-tokens N]
+        [--env | --powershell | --json]
+                         Mint a short-lived proxy key using ${BRAND.envPrefix}GRANT (no passphrase needed)
+  renew --grant <id> [--ttl <t>] [--json]
+                         Renew a key created by ${BRAND.envPrefix}GRANT (never past the grant's expiry)
 `;
 
 // setup keeps going after a rejected entry; everywhere else a failure ends the command.
@@ -259,6 +274,45 @@ function envLines(proxy: Proxy, token: string, powershell?: boolean): string {
   const prefix = PROVIDERS[proxy.provider].envPrefix;
   const pairs: [string, string][] = [[`${prefix}_BASE_URL`, proxyBaseUrl(proxy)], [`${prefix}_API_KEY`, token]];
   return pairs.map(([k, v]) => (powershell ? `$env:${k} = "${v}"` : `export ${k}=${v}`)).join('\n');
+}
+
+async function callGrant(method: string, path: string, body?: Record<string, unknown>): Promise<any> {
+  const token = envVar('GRANT')?.trim();
+  if (!token) fail(`Set ${BRAND.envPrefix}GRANT=wg-... in your environment first.`);
+  let res: Response;
+  try {
+    res = await fetch(url(path), {
+      method,
+      headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    return fail("wickey isn't running. Start it with `wickey start`.");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) fail(data.error?.message ?? `Grant request failed (${res.status}).`);
+  return data;
+}
+
+function parseTokenCount(flag: string, value: string): number {
+  const m = /^(\d+(?:\.\d+)?)\s*([km])?$/i.exec(value.trim());
+  if (!m) fail(`--${flag} needs a number like 500000, 500k or 1m.`);
+  const mult = m[2]?.toLowerCase() === 'm' ? 1_000_000 : m[2]?.toLowerCase() === 'k' ? 1_000 : 1;
+  const n = Math.round(Number(m[1]) * mult);
+  if (!Number.isSafeInteger(n) || n < 1) fail(`--${flag} must be at least 1.`);
+  return n;
+}
+
+function grantTimeLeft(g: Grant): string {
+  if (g.status === 'revoked') return 'revoked';
+  if (g.status === 'expired') return `expired ${formatDuration((Date.now() - g.expiresAt) / 1000)} ago`;
+  return `${formatDuration((g.expiresAt - Date.now()) / 1000)} left`;
+}
+
+function grantBudgetText(g: Grant): string {
+  const used = g.usage.tokensIn + g.usage.tokensOut;
+  if (g.tokenBudget !== null) return `${compact(used)}/${compact(g.tokenBudget)} tok`;
+  return used > 0 ? `${compact(used)} tok` : 'no cap';
 }
 
 function printIssued(proxy: Proxy, token: string, format: Format): void {
@@ -436,6 +490,10 @@ async function main(argv: string[]): Promise<void> {
       'max-lifetime': { type: 'string' },
       'allow-uncapped': { type: 'boolean' },
       'refuse-uncapped': { type: 'boolean' },
+      grant: { type: 'boolean' },
+      'key-ttl': { type: 'string' },
+      'max-keys': { type: 'string' },
+      budget: { type: 'string' },
       service: { type: 'boolean' },
       recovery: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
@@ -707,7 +765,109 @@ async function main(argv: string[]): Promise<void> {
       return;
     }
 
+    case 'grant': {
+      const sub = arg;
+      const target = positionals[2];
+      if (sub === 'create') {
+        if (!target || !values.credential) {
+          fail('Usage: wickey grant create <name> --credential <c1>[,<c2>...] [--ttl 1h] [--key-ttl 10m] [--max-keys 20] [--budget 500k] [--models all|a,b] [--rpm 30]');
+        }
+        const credentials = values.credential.split(',').map((s) => s.trim()).filter(Boolean);
+        if (!credentials.length) fail('Pass at least one credential with --credential <name>.');
+        const maxKeys = values['max-keys'] !== undefined ? parseCount('max-keys', values['max-keys']) : 20;
+        const tokenBudget = values.budget !== undefined ? parseTokenCount('budget', values.budget) : null;
+        const rpm = values.rpm !== undefined ? parseCount('rpm', values.rpm) : null;
+        const models = values.models === undefined ? null : modelsOrFail(String(values.models));
+        if (!hasTerminal()) fail(noTerminalMessage());
+        const passphrase = await promptHidden('Wickey passphrase: ');
+        if (passphrase === null) fail(noTerminalMessage());
+        if (!passphrase) fail('Cancelled.');
+        cli.passphrase = passphrase;
+        await approvalHint('create grant');
+        const data = await call('POST', '/api/grants', {
+          name: target,
+          credentials,
+          ttl: values.ttl ?? '1h',
+          maxKeyTtl: values['key-ttl'] ?? '10m',
+          maxKeys,
+          models,
+          tokenBudget,
+          rpm,
+          refuseUncounted: !values['allow-uncapped'],
+          passphrase,
+        }, false);
+        const { grant, token } = data as { grant: Grant; token: string };
+        if (values.json) {
+          console.log(JSON.stringify({ id: grant.id, name: grant.name, token, expiresAt: new Date(grant.expiresAt).toISOString(), grant }));
+          return;
+        }
+        console.log(`Created grant "${grant.name}" (${grant.id}), expires at ${new Date(grant.expiresAt).toLocaleString()}`);
+        console.log(`Credentials: ${grant.credentialNames.join(', ')}  |  Max keys: ${grant.maxKeys}  |  Max key TTL: ${formatDuration(grant.maxKeyTtlSeconds)}  |  Budget: ${grant.tokenBudget !== null ? compact(grant.tokenBudget) : 'none'}\n`);
+        console.log(`export ${BRAND.envPrefix}GRANT=${token}\n`);
+        console.log(`Shown only once: copy the grant token now. Revoke any time with \`${BRAND.command} grant revoke ${grant.name}\`.`);
+        return;
+      }
+      if (sub === 'list') {
+        const grants = listGrants();
+        if (!grants.length) return console.log(`No agent grants yet. Create one with \`${BRAND.command} grant create <name> --credential <cred>\`.`);
+        console.log(table([
+          ['ID', 'NAME', 'CREDENTIALS', 'TOKEN', 'STATUS', 'TIME', 'KEYS', 'BUDGET'],
+          ...grants.map((g) => [
+            g.id, g.name, g.credentialNames.join(', '), g.maskedToken,
+            !g.integrityOk || !g.usage.ok || g.rollbackFlagged ? `${g.status} (TAMPERED)` : g.status,
+            grantTimeLeft(g), `${g.usage.keysCreated}/${g.maxKeys}`, grantBudgetText(g),
+          ]),
+        ]));
+        return;
+      }
+      if (sub === 'revoke') {
+        if (!target) fail('Usage: wickey grant revoke <name-or-id>');
+        const { grant, revokedKeys } = await call('POST', `/api/grants/${enc(target)}/revoke`);
+        console.log(`Revoked grant "${grant.name}" (${grant.id}). ${revokedKeys} active key${revokedKeys === 1 ? '' : 's'} stopped immediately.`);
+        return;
+      }
+      if (sub === 'delete') {
+        if (!target) fail('Usage: wickey grant delete <name-or-id>');
+        await call('DELETE', `/api/grants/${enc(target)}`);
+        console.log(`Deleted grant "${target}".`);
+        return;
+      }
+      if (sub === 'status') {
+        const data = await callGrant('GET', '/g/status');
+        if (values.json) return console.log(JSON.stringify(data));
+        const g: Grant = data.grant;
+        console.log(`Grant "${g.name}" (${g.id}) - ${g.status}, ${grantTimeLeft(g)}`);
+        console.log(`Credentials: ${g.credentialNames.join(', ')}`);
+        console.log(`Keys: ${g.usage.keysCreated}/${g.maxKeys} created (${data.remainingKeys} remaining)`);
+        console.log(`Budget: ${grantBudgetText(g)}${data.remainingBudget !== null ? ` (${compact(data.remainingBudget)} remaining)` : ''}`);
+        if (data.keys.length) {
+          console.log('');
+          console.log(table([
+            ['ID', 'NAME', 'CREDENTIAL', 'KEY', 'STATUS', 'TIME'],
+            ...data.keys.map((p: Proxy) => [p.id, p.label ?? '-', p.credentialName, p.maskedKey, p.status, timeLeft(p)]),
+          ]));
+        }
+        return;
+      }
+      fail('Usage: wickey grant create | list | revoke | delete | status');
+    }
+
     case 'issue': {
+      if (values.grant) {
+        if (values['auto-renew'] !== undefined || values['max-lifetime'] !== undefined) {
+          fail('Keys created by a grant cannot use auto-renew. Renew them with `wickey renew --grant <id>`.');
+        }
+        const body: Record<string, unknown> = {};
+        if (arg) body.credential = arg;
+        if (values.ttl !== undefined) body.ttl = values.ttl;
+        if (values.name !== undefined) body.label = values.name;
+        if (values.models !== undefined) body.models = modelsOrFail(String(values.models));
+        if (values.rpm !== undefined) body.rpm = parseCount('rpm', values.rpm);
+        if (values['max-tokens'] !== undefined) body.tokenCap = parseCount('max-tokens', values['max-tokens']);
+        if (values['allow-uncapped']) body.refuseUncounted = false;
+        const { proxy, token } = await callGrant('POST', '/g/keys', body);
+        return printIssued(proxy, token, values);
+      }
       if (!arg) fail('Usage: wickey issue <credential> [--ttl 60s]');
       const { proxy, token } = await call('POST', '/api/proxies', { credential: arg, ttl: values.ttl, label: values.name, limits: limitsFromFlags(values), autoRenew: autoRenewFromFlags(values) });
       return printIssued(proxy, token, values);
@@ -741,7 +901,11 @@ async function main(argv: string[]): Promise<void> {
       if (!proxies.length) return console.log('No proxies yet. Issue one with `wickey issue <credential>`.');
       console.log(table([
         ['ID', 'NAME', 'CREDENTIAL', 'KEY', 'STATUS', 'TIME', 'LIMITS / USAGE', 'BASE URL'],
-        ...proxies.map((p) => [p.id, p.label ?? '-', p.credentialName, p.maskedKey, p.cleanedUp ? 'cleaned up' : p.cleanedTampered ? `${p.status} (TAMPERED: marked cleaned up while active)` : p.status, timeLeft(p), limitsSummary(p), proxyBaseUrl(p)]),
+        ...proxies.map((p) => {
+          const baseName = p.label ?? '-';
+          const nameCell = p.grantName ? `${baseName === '-' ? '' : `${baseName} `}(via grant ${p.grantName})` : baseName;
+          return [p.id, nameCell, p.credentialName, p.maskedKey, p.cleanedUp ? 'cleaned up' : p.cleanedTampered ? `${p.status} (TAMPERED: marked cleaned up while active)` : p.status, timeLeft(p), limitsSummary(p), proxyBaseUrl(p)];
+        }),
       ]));
       return;
     }
@@ -800,8 +964,10 @@ async function main(argv: string[]): Promise<void> {
     }
 
     case 'renew': {
-      if (!arg) fail('Usage: wickey renew <id> [--ttl <t>]');
-      const { proxy } = await call('POST', `/api/proxies/${enc(arg)}/renew`, { ttl: values.ttl });
+      if (!arg) fail('Usage: wickey renew <id> [--ttl <t>] [--grant]');
+      const { proxy } = values.grant
+        ? await callGrant('POST', `/g/keys/${enc(arg)}/renew`, values.ttl ? { ttl: values.ttl } : {})
+        : await call('POST', `/api/proxies/${enc(arg)}/renew`, { ttl: values.ttl });
       if (values.json) return console.log(JSON.stringify({ id: proxy.id, baseUrl: proxyBaseUrl(proxy), maskedKey: proxy.maskedKey, expiresAt: new Date(proxy.expiresAt).toISOString() }));
       console.log(`Renewed proxy ${proxy.id} for ${formatDuration(proxy.ttlSeconds)} with the same key (${proxy.maskedKey}). Nothing to update in your apps.`);
       return;
@@ -816,9 +982,11 @@ async function main(argv: string[]): Promise<void> {
 
     case 'expire':
     case 'revoke': {
-      if (!arg) fail('Usage: wickey expire <id>');
-      const { proxy } = await call('POST', `/api/proxies/${enc(arg)}/expire`);
-      console.log(`Expired proxy ${proxy.id}. Rotate it with \`wickey rotate ${proxy.id}\` to get a new key.`);
+      if (!arg) fail('Usage: wickey expire <id> [--grant]');
+      const { proxy } = values.grant
+        ? await callGrant('POST', `/g/keys/${enc(arg)}/expire`)
+        : await call('POST', `/api/proxies/${enc(arg)}/expire`);
+      console.log(`Expired proxy ${proxy.id}.${values.grant ? '' : ` Rotate it with \`wickey rotate ${proxy.id}\` to get a new key.`}`);
       return;
     }
 

@@ -173,6 +173,7 @@
                   class="block max-w-full rounded-sm text-left hover:underline"
                 >
                   <span class="block truncate font-medium">{proxyName(r.proxyId, r.proxyLabel)}</span>
+                  {#if r.grantName}<span class="block truncate text-[11px] opacity-75">via grant {r.grantName}</span>{/if}
                   {#if r.proxyLabel}<span class="block truncate font-mono opacity-70">{r.proxyId}</span>{/if}
                 </button>
               </td>

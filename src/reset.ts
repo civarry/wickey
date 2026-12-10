@@ -12,6 +12,7 @@ export interface ResetPlan {
   vaultFile: string | null;
   credentials: string[];
   proxies: number;
+  grants: number;
   logEntries: number;
 }
 
@@ -27,7 +28,7 @@ function count(db: DatabaseSync, sql: string): number {
 export function planReset(): ResetPlan {
   const { home, dbPath } = config();
   const vaultFile = path.join(home, 'vault.json');
-  const plan: ResetPlan = { vaultFile: fs.existsSync(vaultFile) ? vaultFile : null, credentials: [], proxies: 0, logEntries: 0 };
+  const plan: ResetPlan = { vaultFile: fs.existsSync(vaultFile) ? vaultFile : null, credentials: [], proxies: 0, grants: 0, logEntries: 0 };
   if (!fs.existsSync(dbPath)) return plan;
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -37,6 +38,7 @@ export function planReset(): ResetPlan {
       plan.credentials = [];
     }
     plan.proxies = count(db, 'SELECT COUNT(*) AS n FROM proxies');
+    plan.grants = count(db, 'SELECT COUNT(*) AS n FROM grants');
     plan.logEntries = count(db, 'SELECT COUNT(*) AS n FROM requests');
   } finally {
     db.close();

@@ -6,7 +6,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { config } from './config.ts';
 import { PROVIDERS, type AuthStyle, type ProviderPreset } from './providers.ts';
 import { parseTtl } from './ttl.ts';
-import { flagRollback } from './metering.ts';
+import {
+  checkGrantHighWater, clearGrantTracking, flagGrantRollback, flagRollback, isGrantRollbackFlagged, observeGrantUsage,
+} from './metering.ts';
 import { chmodQuiet } from './logfile.ts';
 import { deleteSecret, getSecret, isUnlocked, setSecret, sign, verifySignature } from './vault.ts';
 
@@ -75,6 +77,58 @@ export interface AutoRenew {
   maxExpiresAt: number;
 }
 
+export type GrantStatus = 'active' | 'expired' | 'revoked';
+
+export interface GrantUsage {
+  keysCreated: number;
+  requests: number;
+  tokensIn: number;
+  tokensOut: number;
+  uncounted: number;
+  firstUsedAt: number | null;
+  lastUsedAt: number | null;
+  warned80: boolean;
+  expiredNotified: boolean;
+  ok: boolean;
+}
+
+export interface Grant {
+  id: string;
+  name: string;
+  maskedToken: string;
+  credentialIds: string[];
+  credentialNames: string[];
+  /** null = provider's model list; otherwise Selected model IDs. */
+  allowedModels: string[] | null;
+  maxKeyTtlSeconds: number;
+  maxKeys: number;
+  tokenBudget: number | null;
+  rpm: number | null;
+  refuseUncounted: boolean;
+  createdAt: number;
+  expiresAt: number;
+  revokedAt: number | null;
+  status: GrantStatus;
+  usage: GrantUsage;
+  /** False if the grant row failed its HMAC signature when unlocked. */
+  integrityOk: boolean;
+  rollbackFlagged: boolean;
+}
+
+export interface IssuedGrant {
+  grant: Grant;
+  token: string;
+}
+
+export interface GrantUsageUpdate {
+  grantId: string;
+  grantName: string;
+  usage: GrantUsage;
+  tokenBudget: number | null;
+  crossed80: boolean;
+  reachedBudget: boolean;
+}
+
 export type ProxyStatus = 'active' | 'expired';
 
 export interface Proxy {
@@ -83,6 +137,8 @@ export interface Proxy {
   credentialId: string;
   credentialName: string;
   provider: string;
+  grantId: string | null;
+  grantName: string | null;
   ttlSeconds: number;
   createdAt: number;
   expiresAt: number;
@@ -184,6 +240,39 @@ function open(): DatabaseSync {
       seen_hash TEXT NOT NULL DEFAULT '',
       sig TEXT
     );
+    -- Agent grants: temporary bearer tokens that let an agent mint short-lived proxy keys inside
+    -- human-approved bounds. Signed with the vault MAC key; token is stored only as a SHA-256 hash.
+    CREATE TABLE IF NOT EXISTS grants (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      token_tail TEXT,
+      credential_ids TEXT NOT NULL,
+      allowed_models TEXT,
+      max_key_ttl_s INTEGER NOT NULL,
+      max_keys INTEGER NOT NULL,
+      token_budget INTEGER,
+      rpm INTEGER,
+      refuse_uncounted INTEGER NOT NULL DEFAULT 1,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      version INTEGER NOT NULL DEFAULT 0,
+      sig TEXT
+    );
+    CREATE TABLE IF NOT EXISTS grant_usage (
+      grant_id TEXT PRIMARY KEY REFERENCES grants(id) ON DELETE CASCADE,
+      keys_created INTEGER NOT NULL DEFAULT 0,
+      requests INTEGER NOT NULL DEFAULT 0,
+      tokens_in INTEGER NOT NULL DEFAULT 0,
+      tokens_out INTEGER NOT NULL DEFAULT 0,
+      uncounted INTEGER NOT NULL DEFAULT 0,
+      first_used_at INTEGER,
+      last_used_at INTEGER,
+      warned_80 INTEGER NOT NULL DEFAULT 0,
+      expired_notified INTEGER NOT NULL DEFAULT 0,
+      sig TEXT
+    );
   `);
   const columns = db.prepare('PRAGMA table_info(proxies)').all().map((c) => c.name);
   // Only the hash of a proxy key is kept; the key itself is shown once, at issue or rotate. The
@@ -212,6 +301,8 @@ function open(): DatabaseSync {
   // enforces on it except the refusals below, which only make renew/rotate stricter. Clearing it
   // by hand merely unhides the row; to bring the key back an attacker still needs requireAuth.
   if (!columns.includes('cleaned_at')) db.exec('ALTER TABLE proxies ADD COLUMN cleaned_at INTEGER');
+  if (!columns.includes('grant_id')) db.exec('ALTER TABLE proxies ADD COLUMN grant_id TEXT REFERENCES grants(id) ON DELETE CASCADE');
+  db.exec('CREATE INDEX IF NOT EXISTS proxies_by_grant ON proxies (grant_id)');
   if (!credColumns.includes('usage_reporting')) db.exec('ALTER TABLE credentials ADD COLUMN usage_reporting TEXT');
   if (!credColumns.includes('stream_usage')) db.exec('ALTER TABLE credentials ADD COLUMN stream_usage TEXT');
   // Tells refused requests from forwarded ones in the log (auto-renew counts only forwarded use).
@@ -259,8 +350,16 @@ function maskedKey(tail: string | null): string {
   return `${BRAND.keyPrefix}…${tail ?? ''}`;
 }
 
+function maskedGrant(tail: string | null): string {
+  return `${BRAND.grantPrefix}…${tail ?? ''}`;
+}
+
 function newToken(): string {
   return `${BRAND.keyPrefix}${randomBytes(32).toString('base64url')}`;
+}
+
+function newGrantToken(): string {
+  return `${BRAND.grantPrefix}${randomBytes(32).toString('base64url')}`;
 }
 
 function toCredential(row: Record<string, any>): Credential {
@@ -277,20 +376,29 @@ function toCredential(row: Record<string, any>): Credential {
 }
 
 // revoked_at is only set by v0.1's separate "revoke"; such rows simply count as expired.
-function statusOf(row: { expires_at: number; revoked_at: number | null }, now = Date.now()): ProxyStatus {
-  return row.revoked_at === null && now < row.expires_at ? 'active' : 'expired';
+// A grant-owned proxy is also immediately expired if its parent grant is revoked or expired.
+function statusOf(row: { expires_at: number; revoked_at: number | null; grant_id?: string | null; grant_expires_at?: number | null; grant_revoked_at?: number | null }, now = Date.now()): ProxyStatus {
+  if (row.revoked_at !== null || now >= row.expires_at) return 'expired';
+  if (row.grant_id != null) {
+    if (row.grant_revoked_at != null) return 'expired';
+    if (row.grant_expires_at != null && now >= row.grant_expires_at) return 'expired';
+  }
+  return 'active';
 }
 
 function toProxy(row: Record<string, any>): Proxy {
+  const effectiveExpiry = row.grant_expires_at != null ? Math.min(row.expires_at, row.grant_expires_at) : row.expires_at;
   return {
     id: row.id,
     label: row.label,
     credentialId: row.credential_id,
     credentialName: row.credential_name,
     provider: row.provider,
+    grantId: row.grant_id ?? null,
+    grantName: row.grant_name ?? null,
     ttlSeconds: row.ttl_seconds,
     createdAt: row.created_at,
-    expiresAt: row.expires_at,
+    expiresAt: effectiveExpiry,
     status: statusOf(row as any),
     maskedKey: maskedKey(row.token_tail ?? null),
     limits: limitsOf(row),
@@ -358,12 +466,29 @@ function proxySigData(row: Record<string, any>): string {
   // version 0 verify exactly as before; the first write moves them to this format. Dropping the
   // segment (version back to 0) changes the string, so it can't be used to strip it.
   const ver = Number(row.version) > 0 ? ['version-v1', row.version, row.ttl_seconds] : [];
+  // Bind grant-minted proxies to their parent grant so editing grant_id in SQLite breaks the MAC.
+  const grant = row.grant_id != null ? ['grant-v1', row.grant_id] : [];
   const refuse = row.refuse_uncounted === 0 ? 0 : 1;
   const limited = row.allowed_models != null || row.rpm != null || row.token_cap != null || refuse === 0
     || row.renew_window_s != null || row.max_expires_at != null;
-  if (!limited) return [...base, ...ver].join('|');
+  if (!limited) return [...base, ...ver, ...grant].join('|');
   const f = (v: unknown) => (v == null ? '' : String(v));
-  return [...base, 'limits-v2', f(row.allowed_models), f(row.rpm), f(row.token_cap), refuse, f(row.renew_window_s), f(row.max_expires_at), ...ver].join('|');
+  return [...base, 'limits-v2', f(row.allowed_models), f(row.rpm), f(row.token_cap), refuse, f(row.renew_window_s), f(row.max_expires_at), ...ver, ...grant].join('|');
+}
+function grantSigData(row: Record<string, any>): string {
+  const f = (v: unknown) => (v == null ? '' : String(v));
+  const refuse = row.refuse_uncounted === 0 ? 0 : 1;
+  return [
+    'grant', 'v1', row.id, row.name, row.token_hash, row.credential_ids, f(row.allowed_models),
+    row.max_key_ttl_s, row.max_keys, f(row.token_budget), f(row.rpm), refuse,
+    row.created_at, row.expires_at, f(row.revoked_at), row.version,
+  ].join('|');
+}
+function grantUsageSigData(u: Record<string, any>): string {
+  return [
+    'grant-usage', 'v1', u.grant_id, u.keys_created, u.requests, u.tokens_in, u.tokens_out, u.uncounted,
+    u.first_used_at ?? '', u.last_used_at ?? '', u.warned_80 ? 1 : 0, u.expired_notified ? 1 : 0,
+  ].join('|');
 }
 function usageSigData(u: Record<string, any>): string {
   return ['usage', 'v1', u.proxy_id, u.requests, u.tokens_in, u.tokens_out, u.uncounted, u.last_used_at ?? ''].join('|');
@@ -398,9 +523,14 @@ function resignCredential(id: string): void {
 // Highest row version seen per proxy by this process. A signed row from an older copy of the file
 // still verifies, so only this memory can tell it has been put back (same idea as the usage high-water).
 const versionHigh = new Map<string, number>();
+const grantVersionHigh = new Map<string, number>();
 
 function noteVersion(id: string, version: number): void {
   versionHigh.set(id, Math.max(versionHigh.get(id) ?? 0, version));
+}
+
+function noteGrantVersion(id: string, version: number): void {
+  grantVersionHigh.set(id, Math.max(grantVersionHigh.get(id) ?? 0, version));
 }
 
 /** Every legitimate write to a proxies row ends here: bump the version, then sign it. */
@@ -411,13 +541,34 @@ function resignProxy(id: string): void {
   noteVersion(id, row.version);
 }
 
+function resignGrant(id: string): void {
+  open().prepare('UPDATE grants SET version = version + 1 WHERE id = ?').run(id);
+  const row = open().prepare('SELECT * FROM grants WHERE id = ?').get(id) as Record<string, any>;
+  open().prepare('UPDATE grants SET sig = ? WHERE id = ?').run(sign(grantSigData(row)), id);
+  noteGrantVersion(id, row.version);
+}
+
+function resignGrantUsage(grantId: string): void {
+  const row = open().prepare('SELECT * FROM grant_usage WHERE grant_id = ?').get(grantId) as Record<string, any>;
+  open().prepare('UPDATE grant_usage SET sig = ? WHERE grant_id = ?').run(sign(grantUsageSigData(row)), grantId);
+}
+
 function isVersionRolledBack(row: Record<string, any>): boolean {
   return Number(row.version) < (versionHigh.get(row.id) ?? 0);
+}
+
+function isGrantVersionRolledBack(row: Record<string, any>): boolean {
+  return Number(row.version) < (grantVersionHigh.get(row.id) ?? 0);
 }
 
 /** One-time move into a new vault: signs the rows that existed before signing did. */
 export function signExistingRows(): void {
   for (const c of listCredentials()) resignCredential(c.id);
+  for (const { id } of open().prepare('SELECT id FROM grants').all() as { id: string }[]) {
+    resignGrant(id);
+    const res = open().prepare('INSERT OR IGNORE INTO grant_usage (grant_id) VALUES (?)').run(id);
+    if (res.changes) resignGrantUsage(id);
+  }
   for (const { id } of open().prepare('SELECT id FROM proxies').all() as { id: string }[]) {
     resignProxy(id);
     ensureUsageRow(id);
@@ -425,11 +576,11 @@ export function signExistingRows(): void {
 }
 
 /**
- * Recomputes every signature (credentials, proxies, proxy_usage) with the current vault MAC key,
- * in one transaction. Row versions and usage values are left as they are. Needed when the MAC key
- * changes, e.g. moving data into a freshly created vault, and later for a data-key rotation.
- * It trusts the rows as they are (it would launder an edit), so only call it from a deliberate
- * migration, never on a normal path.
+ * Recomputes every signature (credentials, grants, grant_usage, proxies, proxy_usage, settings)
+ * with the current vault MAC key, in one transaction. Row versions and usage values are left as
+ * they are. Needed when the MAC key changes, e.g. moving data into a freshly created vault, and
+ * later for a data-key rotation. It trusts the rows as they are (it would launder an edit), so
+ * only call it from a deliberate migration, never on a normal path.
  */
 export function resignAllRows(): void {
   const d = open();
@@ -437,6 +588,12 @@ export function resignAllRows(): void {
   try {
     for (const r of d.prepare('SELECT * FROM credentials').all() as Record<string, any>[]) {
       d.prepare('UPDATE credentials SET sig = ? WHERE id = ?').run(sign(credentialSigData(r)), r.id);
+    }
+    for (const r of d.prepare('SELECT * FROM grants').all() as Record<string, any>[]) {
+      d.prepare('UPDATE grants SET sig = ? WHERE id = ?').run(sign(grantSigData(r)), r.id);
+    }
+    for (const r of d.prepare('SELECT * FROM grant_usage').all() as Record<string, any>[]) {
+      d.prepare('UPDATE grant_usage SET sig = ? WHERE grant_id = ?').run(sign(grantUsageSigData(r)), r.grant_id);
     }
     for (const r of d.prepare('SELECT * FROM proxies').all() as Record<string, any>[]) {
       d.prepare('UPDATE proxies SET sig = ? WHERE id = ?').run(sign(proxySigData(r)), r.id);
@@ -459,9 +616,11 @@ export function resignAllRows(): void {
 
 const PROXY_SELECT = `
   SELECT p.*, c.name AS credential_name, c.provider AS provider,
+    g.name AS grant_name, g.expires_at AS grant_expires_at, g.revoked_at AS grant_revoked_at,
     u.proxy_id AS u_proxy_id, u.requests AS u_requests, u.tokens_in AS u_tokens_in, u.tokens_out AS u_tokens_out,
     u.uncounted AS u_uncounted, u.last_used_at AS u_last_used_at, u.sig AS u_sig
   FROM proxies p JOIN credentials c ON c.id = p.credential_id
+  LEFT JOIN grants g ON g.id = p.grant_id
   LEFT JOIN proxy_usage u ON u.proxy_id = p.id`;
 
 // ---- Credentials ----
@@ -470,10 +629,14 @@ const PROXY_SELECT = `
 // and `..` is a path.
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
-/** Storing one of our own proxy keys as a "real" key would make the proxy forward to itself. */
+/** Storing one of our own proxy keys or grant tokens as a "real" key would be a mistake or loop. */
 function refuseProxyKey(apiKey: string): void {
-  if (apiKey.trim().startsWith(BRAND.keyPrefix)) {
+  const trimmed = apiKey.trim();
+  if (trimmed.startsWith(BRAND.keyPrefix)) {
     throw new Error('That is a Wickey proxy key, not a provider key. Paste the real key from your provider.');
+  }
+  if (trimmed.startsWith(BRAND.grantPrefix)) {
+    throw new Error('That is a Wickey grant token, not a provider key. Paste the real key from your provider.');
   }
 }
 
@@ -596,11 +759,30 @@ export function listCredentials(): Credential[] {
   return open().prepare('SELECT * FROM credentials ORDER BY created_at').all().map(toCredential);
 }
 
-/** Removes the credential, its vault secret, and every proxy issued from it. */
+/** Removes the credential, its vault secret, every proxy issued from it, and updates grants referencing it. */
 export function removeCredential(nameOrId: string): Credential {
   const credential = getCredential(nameOrId);
   if (!credential) throw new Error(`No credential named "${nameOrId}".`);
-  open().prepare('DELETE FROM credentials WHERE id = ?').run(credential.id);
+  const d = open();
+  d.exec('BEGIN IMMEDIATE');
+  try {
+    d.prepare('DELETE FROM credentials WHERE id = ?').run(credential.id);
+    // Remove this credential from any grant's allowlist and re-sign; revoke grants left with none.
+    const now = Date.now();
+    for (const g of d.prepare('SELECT id, credential_ids, revoked_at FROM grants').all() as Record<string, any>[]) {
+      const ids = parseStringArray(g.credential_ids);
+      if (!ids || !ids.includes(credential.id)) continue;
+      const next = ids.filter((id) => id !== credential.id);
+      const revoked = next.length === 0 && g.revoked_at == null ? now : g.revoked_at;
+      d.prepare('UPDATE grants SET credential_ids = ?, revoked_at = ? WHERE id = ?')
+        .run(JSON.stringify(next), revoked, g.id);
+      if (isUnlocked()) resignGrant(g.id);
+    }
+    d.exec('COMMIT');
+  } catch (err) {
+    try { d.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    throw err;
+  }
   invalidateModels(credential.id);
   deleteSecret(credential.id);
   return credential;
@@ -710,7 +892,12 @@ export function renewProxy(id: string, ttlSeconds?: number): Proxy {
   if (!existing) throw new Error(`No proxy with id "${id}".`);
   refuseIfCleaned(existing);
   const ttl = ttlSeconds ?? existing.ttlSeconds;
-  const expiresAt = restartedExpiry(existing, ttl);
+  let expiresAt = restartedExpiry(existing, ttl);
+  if (existing.grantId) {
+    const parent = verifyActiveGrantForChild(existing.grantId);
+    expiresAt = Math.min(expiresAt, parent.expiresAt);
+    if (expiresAt <= Date.now()) throw new Error(`Grant "${parent.name}" has already expired.`);
+  }
   open()
     .prepare('UPDATE proxies SET ttl_seconds = ?, expires_at = ?, revoked_at = NULL WHERE id = ?')
     .run(ttl, expiresAt, id);
@@ -729,7 +916,12 @@ export function rotateProxy(id: string, ttlSeconds?: number): IssuedProxy {
   if (!existing) throw new Error(`No proxy with id "${id}".`);
   refuseIfCleaned(existing);
   const ttl = ttlSeconds ?? existing.ttlSeconds;
-  const expiresAt = restartedExpiry(existing, ttl);
+  let expiresAt = restartedExpiry(existing, ttl);
+  if (existing.grantId) {
+    const parent = verifyActiveGrantForChild(existing.grantId);
+    expiresAt = Math.min(expiresAt, parent.expiresAt);
+    if (expiresAt <= Date.now()) throw new Error(`Grant "${parent.name}" has already expired.`);
+  }
   const token = newToken();
   open()
     .prepare('UPDATE proxies SET token_hash = ?, token_tail = ?, ttl_seconds = ?, expires_at = ?, revoked_at = NULL, cleaned_at = NULL WHERE id = ?')
@@ -792,8 +984,8 @@ export function listProxies(opts: { includeCleaned?: boolean } = {}): Proxy[] {
 }
 
 export type AuthorizeResult =
-  | { ok: true; proxy: Proxy; credential: Credential }
-  | { ok: false; status: number; message: string; code?: 'usage_rollback' };
+  | { ok: true; proxy: Proxy; credential: Credential; grant: Grant | null }
+  | { ok: false; status: number; message: string; code?: 'usage_rollback'; expiredGrant?: Grant };
 
 /**
  * Checks a presented proxy token. Reads the DB on every call so `expire` and `renew` from
@@ -804,6 +996,10 @@ export function authorize(proxyId: string, token: string | null): AuthorizeResul
     return { ok: false, status: 503, message: 'Locked. Unlock it in the dashboard or with `wickey unlock`.' };
   }
   if (!token) return { ok: false, status: 401, message: 'Missing proxy token.' };
+  // A grant token is only for minting keys via /g/*, never accepted as a proxy key.
+  if (token.startsWith(BRAND.grantPrefix)) {
+    return { ok: false, status: 401, message: 'That is a Wickey grant token (wg-), not a proxy key (sk-wick-). Use the grant to issue a proxy key first.' };
+  }
   // The dashboard and `list` show keys as sk-wick-…abcde. Pasting that is an easy mistake; say so.
   // Node reads header bytes as Latin-1, so a pasted "…" arrives as its UTF-8 bytes: decode first.
   const asSent = Buffer.from(token, 'latin1').toString('utf8');
@@ -834,12 +1030,18 @@ export function authorize(proxyId: string, token: string | null): AuthorizeResul
     // Fail closed, like the integrity check: the row was edited outside Wickey.
     return { ok: false, status: 401, message: `Proxy record was marked cleaned up while active (it was changed outside Wickey). Rotate or delete it: \`wickey rotate ${proxy.id}\`.` };
   }
+  let grant: Grant | null = null;
+  if (proxy.grantId) {
+    const check = verifyGrantForForward(proxy.grantId);
+    if (!check.ok) return check;
+    grant = check.grant;
+  }
   if (proxy.status === 'expired') {
     if (proxy.cleanedUp) return { ok: false, status: 401, message: 'Proxy key was retired by `wickey env`. Run it again for a fresh key.' };
     return {
       ok: false,
       status: 401,
-      message: `Proxy token expired at ${new Date(proxy.expiresAt).toISOString()}. Run \`wickey renew ${proxy.id}\`.`,
+      message: `Proxy token expired at ${new Date(proxy.expiresAt).toISOString()}. ${proxy.grantId ? 'Issue or renew a key using your grant.' : `Run \`wickey renew ${proxy.id}\`.`}`,
     };
   }
   const credRow = open().prepare('SELECT * FROM credentials WHERE id = ?').get(proxy.credentialId) as Record<string, any>;
@@ -847,7 +1049,10 @@ export function authorize(proxyId: string, token: string | null): AuthorizeResul
     // Refuse rather than risk sending the real key to a base URL someone else wrote into the file.
     return { ok: false, status: 502, message: `Credential "${credRow.name}" failed its integrity check (it was changed outside Wickey). Re-save it from the dashboard.` };
   }
-  return { ok: true, proxy, credential: toCredential(credRow) };
+  if (grant && !grant.credentialIds.includes(proxy.credentialId)) {
+    return { ok: false, status: 401, message: `Grant "${grant.name}" no longer permits credential "${credRow.name}".` };
+  }
+  return { ok: true, proxy, credential: toCredential(credRow), grant };
 }
 
 
@@ -952,6 +1157,9 @@ function autoRenewLoosening(old: AutoRenew | null, next: AutoRenew | null): bool
 export function setAutoRenew(id: string, input: unknown): Proxy {
   const existing = getProxy(id);
   if (!existing) throw new Error(`No proxy with id "${id}".`);
+  if (existing.grantId && input != null) {
+    throw new Error('Keys created by a grant cannot use auto-renew. Renew them through the grant instead.');
+  }
   const ar = normalizeAutoRenew(input, { ttlSeconds: existing.ttlSeconds, expiresAt: existing.expiresAt, now: Date.now(), current: existing.autoRenew });
   open().prepare('UPDATE proxies SET renew_window_s = ?, max_expires_at = ? WHERE id = ?').run(ar?.windowSeconds ?? null, ar?.maxExpiresAt ?? null, id);
   resignProxy(id);
@@ -972,6 +1180,7 @@ export function setAutoRenew(id: string, input: unknown): Proxy {
 export function renewIfDue(id: string, usedTokens: number, now = Date.now(), asOf = now): number | null {
   const row = open().prepare('SELECT * FROM proxies WHERE id = ?').get(id) as Record<string, any> | undefined;
   if (!row || !isUnlocked() || !verifySignature(proxySigData(row), row.sig) || isVersionRolledBack(row)) return null;
+  if (row.grant_id != null) return null;
   if (row.renew_window_s == null || row.max_expires_at == null) return null;
   if (row.revoked_at !== null || row.expires_at <= asOf) return null;
   if (row.token_cap != null && usedTokens >= row.token_cap) return null;
@@ -986,8 +1195,26 @@ export function renewIfDue(id: string, usedTokens: number, now = Date.now(), asO
 
 /** Replaces a proxy's limits (full value, not a patch) and re-signs. The caller decides whether it needs the passphrase. */
 export function setLimits(id: string, input: Partial<Limits>): Proxy {
-  if (!getProxy(id)) throw new Error(`No proxy with id "${id}".`);
+  const existing = getProxy(id);
+  if (!existing) throw new Error(`No proxy with id "${id}".`);
   const limits = normalizeLimits(input);
+  if (existing.grantId) {
+    const g = getGrant(existing.grantId);
+    if (g) {
+      if (g.allowedModels !== null && (limits.models === null || limits.models.some((m) => !g.allowedModels!.includes(m)))) {
+        throw new Error(`This key is bounded by grant "${g.name}" and cannot allow models outside the grant.`);
+      }
+      if (g.rpm !== null && (limits.rpm === null || limits.rpm > g.rpm)) {
+        throw new Error(`This key is bounded by grant "${g.name}" (max ${g.rpm} RPM).`);
+      }
+      if (g.tokenBudget !== null && limits.tokenCap !== null && limits.tokenCap > g.tokenBudget) {
+        throw new Error(`This key is bounded by grant "${g.name}" (budget ${g.tokenBudget} tokens).`);
+      }
+      if (g.refuseUncounted && !limits.refuseUncounted) {
+        throw new Error(`This key is bounded by grant "${g.name}" and cannot allow uncounted requests.`);
+      }
+    }
+  }
   open()
     .prepare('UPDATE proxies SET allowed_models = ?, rpm = ?, token_cap = ?, refuse_uncounted = ? WHERE id = ?')
     .run(limits.models ? JSON.stringify(limits.models) : null, limits.rpm, limits.tokenCap, limits.refuseUncounted ? 1 : 0, id);
@@ -1014,17 +1241,20 @@ export function getUsage(proxyId: string): UsageTotals {
 }
 
 /**
- * Adds one request to the totals and re-signs, in one transaction. A row whose signature is
- * already bad is left alone (re-signing would launder the edit) and ok:false is returned.
+ * Adds one request to the totals and re-signs, in one transaction. For grant-owned proxies, also
+ * updates and re-signs the parent grant's shared usage in the same transaction. A row whose
+ * signature is already bad is left alone (re-signing would launder the edit) and ok:false is returned.
  */
 export function recordUsage(
   proxyId: string,
   input: { tokensIn?: number; tokensOut?: number; counted: boolean; at: number },
-): UsageTotals {
+): UsageTotals & { grant?: GrantUsageUpdate } {
   const d = open();
   d.exec('BEGIN IMMEDIATE');
+  let grantMeta: { grantId: string; grantName: string; tokenBudget: number | null; crossed80: boolean; reachedBudget: boolean } | null = null;
   try {
-    if (!d.prepare('SELECT 1 FROM proxies WHERE id = ?').get(proxyId)) throw new Error(`No proxy with id "${proxyId}".`);
+    const proxyRow = d.prepare('SELECT id, grant_id FROM proxies WHERE id = ?').get(proxyId) as { id: string; grant_id: string | null } | undefined;
+    if (!proxyRow) throw new Error(`No proxy with id "${proxyId}".`);
     const existing = d.prepare('SELECT * FROM proxy_usage WHERE proxy_id = ?').get(proxyId) as Record<string, any> | undefined;
     if (existing && !verifySignature(usageSigData(existing), existing.sig)) {
       d.exec('ROLLBACK');
@@ -1033,18 +1263,56 @@ export function recordUsage(
     const nat = (n: unknown) => (typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
     const tin = input.counted ? nat(input.tokensIn) : 0;
     const tout = input.counted ? nat(input.tokensOut) : 0;
+
+    let grantRow: Record<string, any> | undefined;
+    let grantUsageRow: Record<string, any> | undefined;
+    if (proxyRow.grant_id) {
+      grantRow = d.prepare('SELECT * FROM grants WHERE id = ?').get(proxyRow.grant_id) as Record<string, any> | undefined;
+      grantUsageRow = d.prepare('SELECT * FROM grant_usage WHERE grant_id = ?').get(proxyRow.grant_id) as Record<string, any> | undefined;
+      if (!grantRow || !grantUsageRow || !verifySignature(grantUsageSigData(grantUsageRow), grantUsageRow.sig)) {
+        d.exec('ROLLBACK');
+        return { ...getUsage(proxyId), ok: false };
+      }
+    }
+
     d.prepare('INSERT OR IGNORE INTO proxy_usage (proxy_id) VALUES (?)').run(proxyId);
     d.prepare(
       `UPDATE proxy_usage SET requests = requests + 1, tokens_in = tokens_in + ?, tokens_out = tokens_out + ?,
        uncounted = uncounted + ?, last_used_at = ? WHERE proxy_id = ?`,
     ).run(tin, tout, input.counted ? 0 : 1, input.at, proxyId);
     resignUsage(proxyId);
+
+    if (proxyRow.grant_id && grantRow && grantUsageRow) {
+      const prevTotal = Number(grantUsageRow.tokens_in) + Number(grantUsageRow.tokens_out);
+      const nextTotal = prevTotal + tin + tout;
+      const budget = grantRow.token_budget == null ? null : Number(grantRow.token_budget);
+      const crossed80 = budget !== null && !grantUsageRow.warned_80 && nextTotal >= Math.ceil(budget * 0.8);
+      const reachedBudget = budget !== null && prevTotal < budget && nextTotal >= budget;
+      d.prepare(
+        `UPDATE grant_usage SET requests = requests + 1, tokens_in = tokens_in + ?, tokens_out = tokens_out + ?,
+         uncounted = uncounted + ?, last_used_at = ?, warned_80 = CASE WHEN ? THEN 1 ELSE warned_80 END WHERE grant_id = ?`,
+      ).run(tin, tout, input.counted ? 0 : 1, input.at, crossed80 ? 1 : 0, proxyRow.grant_id);
+      resignGrantUsage(proxyRow.grant_id);
+      grantMeta = { grantId: proxyRow.grant_id, grantName: String(grantRow.name), tokenBudget: budget, crossed80, reachedBudget };
+    }
     d.exec('COMMIT');
   } catch (err) {
     try { d.exec('ROLLBACK'); } catch { /* already rolled back */ }
     throw err;
   }
-  return getUsage(proxyId);
+  const usage = getUsage(proxyId);
+  if (!grantMeta) return usage;
+  return {
+    ...usage,
+    grant: {
+      grantId: grantMeta.grantId,
+      grantName: grantMeta.grantName,
+      usage: getGrantUsage(grantMeta.grantId),
+      tokenBudget: grantMeta.tokenBudget,
+      crossed80: grantMeta.crossed80,
+      reachedBudget: grantMeta.reachedBudget,
+    },
+  };
 }
 
 // ---- Request log (informational, unsigned, metadata only) ----
@@ -1091,7 +1359,7 @@ export function recentRequests(proxyId: string, limit = 20): RequestLogEntry[] {
 }
 
 /** Cross-proxy log page, newest first. Keyset by id (`before`), so rows arriving meanwhile never shift a page. */
-export function requestsPage(opts: { proxyId?: string; status?: 'ok' | 'refused'; before?: number; limit?: number }): { requests: (RequestLogEntry & { proxyLabel: string | null })[]; nextBefore: number | null } {
+export function requestsPage(opts: { proxyId?: string; status?: 'ok' | 'refused'; before?: number; limit?: number }): { requests: (RequestLogEntry & { proxyLabel: string | null; grantId: string | null; grantName: string | null })[]; nextBefore: number | null } {
   const n = Math.min(Math.max(Math.floor(opts.limit ?? 50) || 50, 1), 200);
   const where: string[] = [];
   const args: (string | number)[] = [];
@@ -1099,13 +1367,18 @@ export function requestsPage(opts: { proxyId?: string; status?: 'ok' | 'refused'
   if (opts.status === 'refused') where.push('r.refused_reason IS NOT NULL');
   if (opts.status === 'ok') where.push('r.refused_reason IS NULL');
   if (opts.before !== undefined) { where.push('r.id < ?'); args.push(opts.before); }
-  const sql = `SELECT r.*, p.label AS proxy_label FROM requests r JOIN proxies p ON p.id = r.proxy_id ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY r.id DESC LIMIT ?`;
+  const sql = `SELECT r.*, p.label AS proxy_label, p.grant_id AS grant_id, g.name AS grant_name
+    FROM requests r JOIN proxies p ON p.id = r.proxy_id
+    LEFT JOIN grants g ON g.id = p.grant_id
+    ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY r.id DESC LIMIT ?`;
   // One extra row tells whether another page exists without a second query.
   const rows = open().prepare(sql).all(...args, n + 1) as any[];
   const page = rows.slice(0, n);
   return {
     requests: page.map((r) => ({
-      id: r.id, proxyId: r.proxy_id, proxyLabel: r.proxy_label ?? null, at: r.at, model: r.model, status: r.status,
+      id: r.id, proxyId: r.proxy_id, proxyLabel: r.proxy_label ?? null,
+      grantId: r.grant_id ?? null, grantName: r.grant_name ?? null,
+      at: r.at, model: r.model, status: r.status,
       tokensIn: r.tokens_in, tokensOut: r.tokens_out, durationMs: r.duration_ms, refusedReason: r.refused_reason ?? null,
       event: r.event ?? null, renewedTo: r.renewed_to ?? null,
     })),
@@ -1173,4 +1446,703 @@ export function readEventsSeen(): SeenRead {
 export function writeEventsSeen(seq: number, hash: string): void {
   open().prepare('INSERT INTO event_settings (id, seen_seq, seen_hash) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET seen_seq = excluded.seen_seq, seen_hash = excluded.seen_hash').run(seq, hash);
   resignEventSettings();
+}
+
+// ---- Agent grants (signed) ----
+
+export const MAX_GRANT_KEYS = 10_000;
+
+function parseStringArray(raw: unknown): string[] | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.every((s) => typeof s === 'string') ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function grantStatusOf(row: { expires_at: number; revoked_at: number | null }, now = Date.now()): GrantStatus {
+  if (row.revoked_at !== null) return 'revoked';
+  return now < row.expires_at ? 'active' : 'expired';
+}
+
+function grantUsageFromJoin(row: Record<string, any>): GrantUsage {
+  const present = row.gu_grant_id != null;
+  const raw = {
+    grant_id: row.id,
+    keys_created: row.gu_keys_created ?? 0,
+    requests: row.gu_requests ?? 0,
+    tokens_in: row.gu_tokens_in ?? 0,
+    tokens_out: row.gu_tokens_out ?? 0,
+    uncounted: row.gu_uncounted ?? 0,
+    first_used_at: row.gu_first_used_at ?? null,
+    last_used_at: row.gu_last_used_at ?? null,
+    warned_80: row.gu_warned_80 ?? 0,
+    expired_notified: row.gu_expired_notified ?? 0,
+  };
+  return {
+    keysCreated: raw.keys_created,
+    requests: raw.requests,
+    tokensIn: raw.tokens_in,
+    tokensOut: raw.tokens_out,
+    uncounted: raw.uncounted,
+    firstUsedAt: raw.first_used_at,
+    lastUsedAt: raw.last_used_at,
+    warned80: raw.warned_80 !== 0,
+    expiredNotified: raw.expired_notified !== 0,
+    ok: isUnlocked() ? (present && verifySignature(grantUsageSigData(raw), row.gu_sig)) : true,
+  };
+}
+
+const GRANT_SELECT = `
+  SELECT g.*,
+    gu.grant_id AS gu_grant_id, gu.keys_created AS gu_keys_created, gu.requests AS gu_requests,
+    gu.tokens_in AS gu_tokens_in, gu.tokens_out AS gu_tokens_out, gu.uncounted AS gu_uncounted,
+    gu.first_used_at AS gu_first_used_at, gu.last_used_at AS gu_last_used_at,
+    gu.warned_80 AS gu_warned_80, gu.expired_notified AS gu_expired_notified, gu.sig AS gu_sig
+  FROM grants g
+  LEFT JOIN grant_usage gu ON gu.grant_id = g.id`;
+
+function credentialNameMap(): Map<string, string> {
+  const m = new Map<string, string>();
+  for (const r of open().prepare('SELECT id, name FROM credentials').all() as { id: string; name: string }[]) {
+    m.set(r.id, r.name);
+  }
+  return m;
+}
+
+function toGrant(row: Record<string, any>, names = credentialNameMap()): Grant {
+  const credentialIds = parseStringArray(row.credential_ids) ?? [];
+  let allowedModels: string[] | null = null;
+  if (row.allowed_models != null) {
+    allowedModels = parseStringArray(row.allowed_models) ?? [];
+  }
+  const integrityOk = isUnlocked() ? verifySignature(grantSigData(row), row.sig) : true;
+  return {
+    id: row.id,
+    name: row.name,
+    maskedToken: maskedGrant(row.token_tail ?? null),
+    credentialIds,
+    credentialNames: credentialIds.map((id) => names.get(id) ?? id),
+    allowedModels,
+    maxKeyTtlSeconds: row.max_key_ttl_s,
+    maxKeys: row.max_keys,
+    tokenBudget: row.token_budget ?? null,
+    rpm: row.rpm ?? null,
+    refuseUncounted: row.refuse_uncounted !== 0,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    revokedAt: row.revoked_at ?? null,
+    status: grantStatusOf(row as any),
+    usage: grantUsageFromJoin(row),
+    integrityOk,
+    rollbackFlagged: isGrantRollbackFlagged(row.id),
+  };
+}
+
+/** Strict read for grant usage enforcement: ok is false if locked, missing, or tampered. */
+export function getGrantUsage(grantId: string): GrantUsage {
+  const row = open().prepare('SELECT * FROM grant_usage WHERE grant_id = ?').get(grantId) as Record<string, any> | undefined;
+  if (!row) {
+    return {
+      keysCreated: 0, requests: 0, tokensIn: 0, tokensOut: 0, uncounted: 0,
+      firstUsedAt: null, lastUsedAt: null, warned80: false, expiredNotified: false, ok: false,
+    };
+  }
+  return {
+    keysCreated: row.keys_created,
+    requests: row.requests,
+    tokensIn: row.tokens_in,
+    tokensOut: row.tokens_out,
+    uncounted: row.uncounted,
+    firstUsedAt: row.first_used_at,
+    lastUsedAt: row.last_used_at,
+    warned80: row.warned_80 !== 0,
+    expiredNotified: row.expired_notified !== 0,
+    ok: isUnlocked() && verifySignature(grantUsageSigData(row), row.sig),
+  };
+}
+
+export function getGrant(nameOrId: string): Grant | null {
+  const d = open();
+  const byId = d.prepare(`${GRANT_SELECT} WHERE g.id = ?`).get(nameOrId) as Record<string, any> | undefined;
+  if (byId) return toGrant(byId);
+  const byName = d.prepare(`${GRANT_SELECT} WHERE g.name = ? ORDER BY g.created_at DESC`).all(nameOrId) as Record<string, any>[];
+  if (!byName.length) return null;
+  const active = byName.find((r) => grantStatusOf(r as any) === 'active');
+  return toGrant(active ?? byName[0]);
+}
+
+export function listGrants(): Grant[] {
+  const names = credentialNameMap();
+  return (open().prepare(`${GRANT_SELECT} ORDER BY g.created_at DESC`).all() as Record<string, any>[]).map((r) => toGrant(r, names));
+}
+
+export function listGrantProxies(grantId: string): Proxy[] {
+  return open().prepare(`${PROXY_SELECT} WHERE p.grant_id = ? ORDER BY p.created_at DESC`).all(grantId).map(toProxy);
+}
+
+export interface CreateGrantInput {
+  name: string;
+  credentials: string[];
+  ttlSeconds: number;
+  maxKeyTtlSeconds: number;
+  maxKeys: number;
+  models?: string[] | null;
+  tokenBudget?: number | null;
+  rpm?: number | null;
+  refuseUncounted?: boolean;
+}
+
+export function createGrant(input: CreateGrantInput): IssuedGrant {
+  if (!isUnlocked()) throw new Error('Wickey is locked. Unlock it first.');
+  if (typeof input.name !== 'string' || !NAME_RE.test(input.name)) {
+    throw new Error('Grant name must be 1-64 letters, numbers, dots, dashes or underscores, and start with a letter or number.');
+  }
+  const existing = getGrant(input.name);
+  if (existing && existing.status === 'active') {
+    throw new Error(`An active grant named "${input.name}" already exists. Revoke it first or pick another name.`);
+  }
+  if (!Array.isArray(input.credentials) || input.credentials.length === 0) {
+    throw new Error('Pick at least one credential for this grant.');
+  }
+  const credIds: string[] = [];
+  for (const ref of input.credentials) {
+    if (typeof ref !== 'string' || !ref.trim()) throw new Error('Each credential must be a credential name or ID.');
+    const credRow = open().prepare('SELECT * FROM credentials WHERE name = ? OR id = ?').get(ref, ref) as Record<string, any> | undefined;
+    if (!credRow) throw new Error(`No credential named "${ref}".`);
+    if (!verifySignature(credentialSigData(credRow), credRow.sig)) {
+      throw new Error(`Credential "${credRow.name}" failed its integrity check. Re-save it before creating a grant.`);
+    }
+    if (!credIds.includes(credRow.id)) credIds.push(credRow.id);
+  }
+  credIds.sort();
+
+  const maxGrantTtlS = Math.floor(MAX_LIFETIME_MS / 1000);
+  const ttlSeconds = intInRange(input.ttlSeconds, 1, maxGrantTtlS, 'Grant lifetime (seconds)');
+  const maxKeyTtlSeconds = intInRange(input.maxKeyTtlSeconds, 1, ttlSeconds, 'Max key lifetime (seconds)');
+  const maxKeys = intInRange(input.maxKeys, 1, MAX_GRANT_KEYS, 'Max keys');
+  const tokenBudget = input.tokenBudget == null ? null : intInRange(input.tokenBudget, 1, MAX_TOKEN_CAP, 'Token budget');
+  const rpm = input.rpm == null ? null : intInRange(input.rpm, 1, MAX_RPM, 'Requests per minute');
+  if (input.refuseUncounted != null && typeof input.refuseUncounted !== 'boolean') {
+    throw new Error('refuseUncounted must be true or false.');
+  }
+  const refuseUncounted = input.refuseUncounted !== false;
+
+  let models: string[] | null = null;
+  if (input.models != null) {
+    const normalized = normalizeLimits({ models: input.models });
+    if (!normalized.models || normalized.models.length === 0) {
+      throw new Error('Pick at least one model, or allow the provider\'s model list (models: null).');
+    }
+    models = [...normalized.models].sort();
+  }
+
+  const id = randomBytes(4).toString('hex');
+  const token = newGrantToken();
+  const now = Date.now();
+  const expiresAt = now + ttlSeconds * 1000;
+  const d = open();
+  d.exec('BEGIN IMMEDIATE');
+  try {
+    d.prepare(
+      `INSERT INTO grants (id, name, token_hash, token_tail, credential_ids, allowed_models,
+        max_key_ttl_s, max_keys, token_budget, rpm, refuse_uncounted, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id, input.name, hashToken(token), token.slice(-TAIL_LENGTH), JSON.stringify(credIds),
+      models ? JSON.stringify(models) : null, maxKeyTtlSeconds, maxKeys, tokenBudget, rpm,
+      refuseUncounted ? 1 : 0, now, expiresAt,
+    );
+    resignGrant(id);
+    d.prepare('INSERT INTO grant_usage (grant_id) VALUES (?)').run(id);
+    resignGrantUsage(id);
+    d.exec('COMMIT');
+  } catch (err) {
+    try { d.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    throw err;
+  }
+  observeGrantUsage(id, { keysCreated: 0, requests: 0, tokensIn: 0, tokensOut: 0, uncounted: 0 });
+  return { grant: getGrant(id)!, token };
+}
+
+/** Immediately revokes a grant and expires every active proxy key it created. */
+export function revokeGrant(nameOrId: string): { grant: Grant; alreadyRevoked: boolean; revokedKeys: number } {
+  if (!isUnlocked()) throw new Error('Wickey is locked. Unlock it first.');
+  const existing = getGrant(nameOrId);
+  if (!existing) throw new Error(`No grant named "${nameOrId}".`);
+  const alreadyRevoked = existing.revokedAt !== null;
+  const now = Date.now();
+  let revokedKeys = 0;
+  const d = open();
+  d.exec('BEGIN IMMEDIATE');
+  try {
+    if (!alreadyRevoked) {
+      d.prepare('UPDATE grants SET revoked_at = ? WHERE id = ?').run(now, existing.id);
+      resignGrant(existing.id);
+    }
+    const activeChildren = d.prepare('SELECT id FROM proxies WHERE grant_id = ? AND expires_at > ?').all(existing.id, now) as { id: string }[];
+    for (const child of activeChildren) {
+      d.prepare('UPDATE proxies SET expires_at = ? WHERE id = ?').run(now, child.id);
+      resignProxy(child.id);
+      revokedKeys++;
+    }
+    d.exec('COMMIT');
+  } catch (err) {
+    try { d.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    throw err;
+  }
+  return { grant: getGrant(existing.id)!, alreadyRevoked, revokedKeys };
+}
+
+/** Deletes a grant and cascades to its usage row and child proxies. */
+export function deleteGrant(nameOrId: string): Grant {
+  const existing = getGrant(nameOrId);
+  if (!existing) throw new Error(`No grant named "${nameOrId}".`);
+  const children = open().prepare('SELECT id FROM proxies WHERE grant_id = ?').all(existing.id) as { id: string }[];
+  open().prepare('DELETE FROM grants WHERE id = ?').run(existing.id);
+  for (const c of children) versionHigh.delete(c.id);
+  grantVersionHigh.delete(existing.id);
+  clearGrantTracking(existing.id);
+  return existing;
+}
+
+function markGrantExpiredNotified(grantId: string): boolean {
+  const d = open();
+  const u = d.prepare('SELECT * FROM grant_usage WHERE grant_id = ?').get(grantId) as Record<string, any> | undefined;
+  if (!u || u.expired_notified !== 0 || !verifySignature(grantUsageSigData(u), u.sig)) return false;
+  d.prepare('UPDATE grant_usage SET expired_notified = 1 WHERE grant_id = ?').run(grantId);
+  resignGrantUsage(grantId);
+  return true;
+}
+
+function verifyActiveGrantForChild(grantId: string): Grant {
+  const row = open().prepare(`${GRANT_SELECT} WHERE g.id = ?`).get(grantId) as Record<string, any> | undefined;
+  if (!row) throw new Error('Parent grant no longer exists.');
+  if (!verifySignature(grantSigData(row), row.sig)) {
+    throw new Error(`Grant "${row.name}" failed its integrity check.`);
+  }
+  if (isGrantVersionRolledBack(row)) {
+    flagGrantRollback(row.id);
+    throw new Error(`Grant "${row.name}" went back to an older version.`);
+  }
+  noteGrantVersion(row.id, Number(row.version));
+  const grant = toGrant(row);
+  if (grant.status === 'revoked') throw new Error(`Grant "${grant.name}" was revoked, so its keys cannot be renewed or rotated.`);
+  if (grant.status === 'expired') throw new Error(`Grant "${grant.name}" has expired, so its keys cannot be renewed or rotated.`);
+  return grant;
+}
+
+type GrantForwardCheck =
+  | { ok: true; grant: Grant }
+  | { ok: false; status: number; message: string; code?: 'usage_rollback'; expiredGrant?: Grant };
+
+function verifyGrantForForward(grantId: string): GrantForwardCheck {
+  const row = open().prepare(`${GRANT_SELECT} WHERE g.id = ?`).get(grantId) as Record<string, any> | undefined;
+  if (!row) return { ok: false, status: 401, message: 'The grant that created this key no longer exists.' };
+  if (!verifySignature(grantSigData(row), row.sig)) {
+    return { ok: false, status: 401, message: `Grant "${row.name}" failed its integrity check (it was changed outside Wickey). Revoke or delete it.` };
+  }
+  if (isGrantVersionRolledBack(row)) {
+    flagGrantRollback(row.id);
+    return {
+      ok: false, status: 403, code: 'usage_rollback',
+      message: `Grant "${row.name}" went back to an older version (the database was restored or edited), so its limits cannot be trusted. Revoke and recreate the grant.`,
+    };
+  }
+  noteGrantVersion(row.id, Number(row.version));
+  const grant = toGrant(row);
+  if (grant.status === 'revoked') {
+    return { ok: false, status: 401, message: `Grant "${grant.name}" was revoked, so every key it created has stopped working.` };
+  }
+  if (grant.status === 'expired') {
+    const expiredJustNow = markGrantExpiredNotified(grant.id);
+    return {
+      ok: false, status: 401,
+      message: `Grant "${grant.name}" expired at ${new Date(grant.expiresAt).toISOString()}, so every key it created has stopped working.`,
+      ...(expiredJustNow ? { expiredGrant: grant } : {}),
+    };
+  }
+  const usage = getGrantUsage(grant.id);
+  if (!usage.ok) {
+    return {
+      ok: false, status: 403, code: 'usage_rollback',
+      message: `The usage totals for grant "${grant.name}" failed their integrity check, so its budget cannot be trusted. Revoke and recreate the grant.`,
+    };
+  }
+  if (checkGrantHighWater(grant.id, usage) || isGrantRollbackFlagged(grant.id)) {
+    return {
+      ok: false, status: 403, code: 'usage_rollback',
+      message: `The usage counters for grant "${grant.name}" went backwards (the database was restored or edited), so its budget cannot be trusted. Revoke and recreate the grant.`,
+    };
+  }
+  observeGrantUsage(grant.id, usage);
+  return { ok: true, grant };
+}
+
+export type GrantAuthResult =
+  | { ok: true; grant: Grant; usage: GrantUsage }
+  | { ok: false; status: number; message: string; code?: 'usage_rollback'; expiredGrant?: Grant };
+
+/** Authenticates a bearer grant token (`wg-...`) for `/g/*` agent endpoints. */
+export function authenticateGrant(token: string | null): GrantAuthResult {
+  if (!isUnlocked()) {
+    return { ok: false, status: 503, message: 'Wickey is locked. Ask the user to unlock Wickey in the dashboard or with `wickey unlock`.' };
+  }
+  if (!token) return { ok: false, status: 401, message: 'Missing grant token. Pass Authorization: Bearer wg-...' };
+  if (token.startsWith(BRAND.keyPrefix)) {
+    return { ok: false, status: 401, message: 'That is a proxy key (sk-wick-), not a grant token (wg-). Proxy keys cannot call grant endpoints.' };
+  }
+  const asSent = Buffer.from(token, 'latin1').toString('utf8');
+  if (asSent.includes('…') || token.includes('…') || token.startsWith(`${BRAND.grantPrefix}...`)) {
+    return { ok: false, status: 401, message: 'That is the masked form of the grant token (wg-…), shown for reference only. Use the full token copied at creation.' };
+  }
+  const hash = hashToken(token);
+  const row = open().prepare(`${GRANT_SELECT} WHERE g.token_hash = ?`).get(hash) as Record<string, any> | undefined;
+  const presented = Buffer.from(hash, 'hex');
+  const stored = Buffer.from(row?.token_hash ?? '00'.repeat(32), 'hex');
+  if (!row || stored.length !== presented.length || !timingSafeEqual(presented, stored)) {
+    return { ok: false, status: 401, message: 'Invalid grant token.' };
+  }
+  const check = verifyGrantForForward(row.id);
+  if (!check.ok) return check;
+  return { ok: true, grant: check.grant, usage: getGrantUsage(check.grant.id) };
+}
+
+export type GrantLimitKind = 'max_keys' | 'token_budget' | 'credential' | 'model' | 'rpm' | 'key_ttl' | 'refuse_uncounted';
+
+export type GrantMintResult =
+  | { ok: true; grant: Grant; issued: IssuedProxy; isFirstUse: boolean }
+  | { ok: false; status: number; message: string; code?: 'usage_rollback'; limitHit?: { grant: Grant; kind: GrantLimitKind }; expiredGrant?: Grant };
+
+/**
+ * Mints a short-lived proxy key under a grant in one atomic transaction. Every parameter is
+ * strictly validated and bounded by the grant's ceilings.
+ */
+export function mintFromGrant(
+  token: string | null,
+  input: {
+    credential?: string;
+    ttlSeconds?: number;
+    label?: string;
+    models?: string[] | null;
+    rpm?: number | null;
+    tokenCap?: number | null;
+    refuseUncounted?: boolean;
+  } = {},
+): GrantMintResult {
+  const d = open();
+  d.exec('BEGIN IMMEDIATE');
+  try {
+    const auth = authenticateGrant(token);
+    if (!auth.ok) {
+      d.exec('COMMIT'); // preserve any expired_notified mark written by verifyGrantForForward
+      return auth;
+    }
+    const { grant, usage } = auth;
+    const now = Date.now();
+
+    if (usage.keysCreated >= grant.maxKeys) {
+      d.exec('ROLLBACK');
+      return {
+        ok: false, status: 403,
+        message: `Grant "${grant.name}" reached its key limit (${usage.keysCreated} of ${grant.maxKeys} keys created). If you are an AI agent, stop and ask the user for a new grant.`,
+        limitHit: { grant, kind: 'max_keys' },
+      };
+    }
+    const usedTokens = usage.tokensIn + usage.tokensOut;
+    if (grant.tokenBudget !== null && usedTokens >= grant.tokenBudget) {
+      d.exec('ROLLBACK');
+      return {
+        ok: false, status: 429,
+        message: `Grant "${grant.name}" used its token budget (${usedTokens} of ${grant.tokenBudget} tokens). If you are an AI agent, stop and ask the user for a new grant.`,
+        limitHit: { grant, kind: 'token_budget' },
+      };
+    }
+
+    // Resolve credential inside grant's allowlist.
+    let credId: string;
+    if (!input.credential) {
+      if (grant.credentialIds.length === 1) {
+        credId = grant.credentialIds[0];
+      } else {
+        d.exec('ROLLBACK');
+        return {
+          ok: false, status: 400,
+          message: `Grant "${grant.name}" allows multiple credentials (${grant.credentialNames.join(', ')}). Specify which credential to use.`,
+        };
+      }
+    } else {
+      const cred = getCredential(input.credential);
+      if (!cred || !grant.credentialIds.includes(cred.id)) {
+        d.exec('ROLLBACK');
+        return {
+          ok: false, status: 403,
+          message: `Grant "${grant.name}" does not allow credential "${input.credential}". Allowed: ${grant.credentialNames.join(', ')}. If you are an AI agent, stop and ask the user.`,
+          limitHit: { grant, kind: 'credential' },
+        };
+      }
+      credId = cred.id;
+    }
+    const credRow = d.prepare('SELECT * FROM credentials WHERE id = ?').get(credId) as Record<string, any> | undefined;
+    if (!credRow || !verifySignature(credentialSigData(credRow), credRow.sig)) {
+      d.exec('ROLLBACK');
+      return { ok: false, status: 502, message: 'The credential for this grant is missing or failed its integrity check.' };
+    }
+
+    // Lifetime: strictly <= maxKeyTtlSeconds and never past grant.expiresAt.
+    let ttlSeconds = grant.maxKeyTtlSeconds;
+    if (input.ttlSeconds !== undefined) {
+      if (typeof input.ttlSeconds !== 'number' || !Number.isInteger(input.ttlSeconds) || input.ttlSeconds < 1) {
+        d.exec('ROLLBACK');
+        return { ok: false, status: 400, message: 'ttlSeconds must be a positive whole number of seconds.' };
+      }
+      if (input.ttlSeconds > grant.maxKeyTtlSeconds) {
+        d.exec('ROLLBACK');
+        return {
+          ok: false, status: 403,
+          message: `Requested lifetime (${input.ttlSeconds}s) exceeds grant "${grant.name}" max key lifetime (${grant.maxKeyTtlSeconds}s). If you are an AI agent, request a shorter lifetime or ask the user.`,
+          limitHit: { grant, kind: 'key_ttl' },
+        };
+      }
+      ttlSeconds = input.ttlSeconds;
+    }
+    const expiresAt = Math.min(now + ttlSeconds * 1000, grant.expiresAt);
+    if (expiresAt <= now) {
+      d.exec('ROLLBACK');
+      return { ok: false, status: 401, message: `Grant "${grant.name}" has expired.` };
+    }
+
+    // Models: subset of grant.allowedModels.
+    let models: string[] | null = grant.allowedModels;
+    if (input.models !== undefined) {
+      if (input.models === null) {
+        if (grant.allowedModels !== null) {
+          d.exec('ROLLBACK');
+          return {
+            ok: false, status: 403,
+            message: `Grant "${grant.name}" only allows these models: ${grant.allowedModels.join(', ')}. If you are an AI agent, pick from that list or ask the user.`,
+            limitHit: { grant, kind: 'model' },
+          };
+        }
+        models = null;
+      } else {
+        let normalized: Limits;
+        try {
+          normalized = normalizeLimits({ models: input.models });
+        } catch (err) {
+          d.exec('ROLLBACK');
+          return { ok: false, status: 400, message: (err as Error).message };
+        }
+        if (!normalized.models || normalized.models.length === 0) {
+          d.exec('ROLLBACK');
+          return { ok: false, status: 400, message: 'models must contain at least one model ID.' };
+        }
+        if (grant.allowedModels !== null && normalized.models.some((m) => !grant.allowedModels!.includes(m))) {
+          d.exec('ROLLBACK');
+          return {
+            ok: false, status: 403,
+            message: `Grant "${grant.name}" only allows these models: ${grant.allowedModels.join(', ')}. If you are an AI agent, pick from that list or ask the user.`,
+            limitHit: { grant, kind: 'model' },
+          };
+        }
+        models = normalized.models;
+      }
+    }
+
+    // RPM: <= grant.rpm when grant sets one.
+    let rpm = grant.rpm;
+    if (input.rpm !== undefined) {
+      if (input.rpm === null) {
+        if (grant.rpm !== null) {
+          d.exec('ROLLBACK');
+          return {
+            ok: false, status: 403,
+            message: `Grant "${grant.name}" caps keys at ${grant.rpm} requests per minute.`,
+            limitHit: { grant, kind: 'rpm' },
+          };
+        }
+        rpm = null;
+      } else {
+        try {
+          rpm = intInRange(input.rpm, 1, MAX_RPM, 'Requests per minute');
+        } catch (err) {
+          d.exec('ROLLBACK');
+          return { ok: false, status: 400, message: (err as Error).message };
+        }
+        if (grant.rpm !== null && rpm > grant.rpm) {
+          d.exec('ROLLBACK');
+          return {
+            ok: false, status: 403,
+            message: `Requested rate limit (${rpm} RPM) exceeds grant "${grant.name}" limit (${grant.rpm} RPM).`,
+            limitHit: { grant, kind: 'rpm' },
+          };
+        }
+      }
+    }
+
+    // Optional per-key tokenCap (shared grant.tokenBudget always enforces on top).
+    let tokenCap: number | null = null;
+    if (input.tokenCap != null) {
+      try {
+        tokenCap = intInRange(input.tokenCap, 1, MAX_TOKEN_CAP, 'Token cap');
+      } catch (err) {
+        d.exec('ROLLBACK');
+        return { ok: false, status: 400, message: (err as Error).message };
+      }
+      if (grant.tokenBudget !== null && tokenCap > grant.tokenBudget) {
+        d.exec('ROLLBACK');
+        return {
+          ok: false, status: 403,
+          message: `Requested token cap (${tokenCap}) exceeds grant "${grant.name}" budget (${grant.tokenBudget}).`,
+          limitHit: { grant, kind: 'token_budget' },
+        };
+      }
+    }
+
+    if (input.refuseUncounted === false && grant.refuseUncounted) {
+      d.exec('ROLLBACK');
+      return {
+        ok: false, status: 403,
+        message: `Grant "${grant.name}" requires refusing uncounted requests.`,
+        limitHit: { grant, kind: 'refuse_uncounted' },
+      };
+    }
+    const refuseUncounted = grant.refuseUncounted ? true : input.refuseUncounted !== false;
+
+    if (input.label !== undefined) {
+      try {
+        validateLabel(input.label);
+      } catch (err) {
+        d.exec('ROLLBACK');
+        return { ok: false, status: 400, message: (err as Error).message };
+      }
+    }
+
+    const proxyId = randomBytes(4).toString('hex');
+    const proxyToken = newToken();
+    const isFirstUse = usage.firstUsedAt === null;
+
+    d.prepare(
+      `INSERT INTO proxies (id, label, credential_id, grant_id, token_hash, token_tail, ttl_seconds, created_at, expires_at,
+        allowed_models, rpm, token_cap, refuse_uncounted, renew_window_s, max_expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+    ).run(
+      proxyId, input.label ?? null, credId, grant.id, hashToken(proxyToken), proxyToken.slice(-TAIL_LENGTH),
+      ttlSeconds, now, expiresAt, models ? JSON.stringify(models) : null, rpm, tokenCap, refuseUncounted ? 1 : 0,
+    );
+    resignProxy(proxyId);
+    ensureUsageRow(proxyId);
+
+    d.prepare(
+      `UPDATE grant_usage SET keys_created = keys_created + 1,
+        first_used_at = COALESCE(first_used_at, ?), last_used_at = ?
+       WHERE grant_id = ?`,
+    ).run(now, now, grant.id);
+    resignGrantUsage(grant.id);
+    d.exec('COMMIT');
+
+    const updatedUsage = getGrantUsage(grant.id);
+    observeGrantUsage(grant.id, updatedUsage);
+    return {
+      ok: true,
+      grant: getGrant(grant.id)!,
+      issued: { proxy: getProxy(proxyId)!, token: proxyToken },
+      isFirstUse,
+    };
+  } catch (err) {
+    try { d.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    throw err;
+  }
+}
+
+export type GrantKeyActionResult =
+  | { ok: true; grant: Grant; proxy: Proxy }
+  | { ok: false; status: number; message: string; code?: 'usage_rollback'; limitHit?: { grant: Grant; kind: GrantLimitKind }; expiredGrant?: Grant };
+
+/** Renews a key created by this grant, strictly capped at maxKeyTtlSeconds and grant.expiresAt. */
+export function renewGrantKey(token: string | null, proxyId: string, ttlSeconds?: number): GrantKeyActionResult {
+  const auth = authenticateGrant(token);
+  if (!auth.ok) return auth;
+  const { grant, usage } = auth;
+  const usedTokens = usage.tokensIn + usage.tokensOut;
+  if (grant.tokenBudget !== null && usedTokens >= grant.tokenBudget) {
+    return {
+      ok: false, status: 429,
+      message: `Grant "${grant.name}" used its token budget (${usedTokens} of ${grant.tokenBudget} tokens). If you are an AI agent, stop and ask the user for a new grant.`,
+      limitHit: { grant, kind: 'token_budget' },
+    };
+  }
+  const row = open().prepare(`${PROXY_SELECT} WHERE p.id = ?`).get(proxyId) as Record<string, any> | undefined;
+  // Isolate strictly: return 404 whether the key does not exist or belongs to another grant / human.
+  if (!row || row.grant_id !== grant.id) {
+    return { ok: false, status: 404, message: `No key "${proxyId}" belongs to this grant.` };
+  }
+  if (!verifySignature(proxySigData(row), row.sig)) {
+    return { ok: false, status: 401, message: 'Proxy record failed its integrity check.' };
+  }
+  if (isVersionRolledBack(row)) {
+    flagRollback(row.id);
+    return { ok: false, status: 403, code: 'usage_rollback', message: 'Proxy record went back to an older version.' };
+  }
+  noteVersion(row.id, Number(row.version));
+
+  const ttl = ttlSeconds ?? Number(row.ttl_seconds);
+  if (typeof ttl !== 'number' || !Number.isInteger(ttl) || ttl < 1) {
+    return { ok: false, status: 400, message: 'ttlSeconds must be a positive whole number of seconds.' };
+  }
+  if (ttl > grant.maxKeyTtlSeconds) {
+    return {
+      ok: false, status: 403,
+      message: `Requested lifetime (${ttl}s) exceeds grant "${grant.name}" max key lifetime (${grant.maxKeyTtlSeconds}s).`,
+      limitHit: { grant, kind: 'key_ttl' },
+    };
+  }
+  const now = Date.now();
+  const expiresAt = Math.min(now + ttl * 1000, grant.expiresAt);
+  if (expiresAt <= now) {
+    return { ok: false, status: 401, message: `Grant "${grant.name}" has expired.` };
+  }
+  open().prepare('UPDATE proxies SET ttl_seconds = ?, expires_at = ?, revoked_at = NULL WHERE id = ?').run(ttl, expiresAt, proxyId);
+  resignProxy(proxyId);
+  return { ok: true, grant, proxy: getProxy(proxyId)! };
+}
+
+/** Expires a key created by this grant. Strictly refuses keys belonging to anyone else. */
+export function expireGrantKey(token: string | null, proxyId: string): GrantKeyActionResult {
+  const auth = authenticateGrant(token);
+  if (!auth.ok) return auth;
+  const { grant } = auth;
+  const row = open().prepare(`${PROXY_SELECT} WHERE p.id = ?`).get(proxyId) as Record<string, any> | undefined;
+  if (!row || row.grant_id !== grant.id) {
+    return { ok: false, status: 404, message: `No key "${proxyId}" belongs to this grant.` };
+  }
+  const now = Date.now();
+  open().prepare('UPDATE proxies SET expires_at = ? WHERE id = ? AND expires_at > ?').run(now, proxyId, now);
+  resignProxy(proxyId);
+  return { ok: true, grant, proxy: getProxy(proxyId)! };
+}
+
+/** Finds grants whose expiry just passed without a notification yet, marks them once, and returns them. */
+export function sweepExpiredGrants(now = Date.now()): Grant[] {
+  if (!isUnlocked()) return [];
+  const d = open();
+  const rows = d.prepare(
+    `${GRANT_SELECT} WHERE g.revoked_at IS NULL AND g.expires_at <= ? AND COALESCE(gu.expired_notified, 0) = 0`,
+  ).all(now) as Record<string, any>[];
+  if (!rows.length) return [];
+  const expired: Grant[] = [];
+  d.exec('BEGIN IMMEDIATE');
+  try {
+    for (const r of rows) {
+      if (!verifySignature(grantSigData(r), r.sig)) continue;
+      if (markGrantExpiredNotified(r.id)) expired.push(toGrant(r));
+    }
+    d.exec('COMMIT');
+  } catch (err) {
+    try { d.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    throw err;
+  }
+  return expired;
 }

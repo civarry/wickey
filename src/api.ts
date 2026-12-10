@@ -7,21 +7,30 @@ import { MAX_IMPORT_ENTRIES, importCredentials } from './credimport.ts';
 import { PROVIDERS, isProvider, type AuthStyle } from './providers.ts';
 import {
   addCredential,
+  authenticateGrant,
+  createGrant,
+  deleteGrant,
   deleteProxy,
+  expireGrantKey,
   expireProxy,
   getCredential,
   getProxy,
   isLoosening,
   issueProxy,
   listCredentials,
+  listGrantProxies,
+  listGrants,
   listProxies,
   mintEnvProxy,
+  mintFromGrant,
   normalizeAutoRenew,
   normalizeLimits,
   recentRequests,
   requestsPage,
   removeCredential,
+  renewGrantKey,
   renewProxy,
+  revokeGrant,
   rotateProxy,
   setAutoRenew,
   setLimits,
@@ -296,6 +305,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, path: 
       // Cleaned-up proxies are included (cleanedAt set); the dashboard hides them unless asked.
       // In-memory D7 flag: the dashboard shows "Needs review" for it.
       proxies: listProxies({ includeCleaned: true }).map((p) => ({ ...p, rollbackFlagged: isRollbackFlagged(p.id) })),
+      grants: listGrants(),
       providers: PROVIDERS,
       defaultTtlSeconds: DEFAULT_TTL_SECONDS,
       proxyOrigin: proxyOrigin(req),
@@ -578,7 +588,181 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse, path: 
     return json(res, 200, { ok: true });
   }
 
+  // ---- Agent grants (human management, session required) ----
+
+  if (method === 'GET' && path === '/api/grants') {
+    return json(res, 200, { grants: listGrants() });
+  }
+
+  // Creating a grant delegates autonomous minting to an agent, so it always requires the
+  // passphrase (never rides on the grace period) and a presence approval when presence mode is on.
+  if (method === 'POST' && path === '/api/grants') {
+    const body = await readJson(req, [
+      'name', 'credentials', 'ttl', 'maxKeyTtl', 'maxKeys', 'models', 'tokenBudget', 'rpm', 'refuseUncounted', 'passphrase',
+    ]);
+    const how = via(req);
+    await confirmWithApproval(typeof body.passphrase === 'string' ? body.passphrase : undefined, 'create grant', how);
+    const ttlSeconds = ttlFrom(body.ttl, 3600)!;
+    const maxKeyTtlSeconds = ttlFrom(body.maxKeyTtl, Math.min(600, ttlSeconds))!;
+    const issued = createGrant({
+      name: String(body.name ?? ''),
+      credentials: Array.isArray(body.credentials) ? body.credentials : [],
+      ttlSeconds,
+      maxKeyTtlSeconds,
+      maxKeys: body.maxKeys,
+      models: body.models,
+      tokenBudget: body.tokenBudget,
+      rpm: body.rpm,
+      refuseUncounted: body.refuseUncounted,
+    });
+    logEvent('grant_created', {
+      grantId: issued.grant.id,
+      name: issued.grant.name,
+      credentials: issued.grant.credentialNames,
+      maxKeys: issued.grant.maxKeys,
+      tokenBudget: issued.grant.tokenBudget,
+      via: how,
+    }, 'warn');
+    return json(res, 201, { grant: issued.grant, token: issued.token });
+  }
+
+  if (method === 'POST' && (m = /^\/api\/grants\/([^/]+)\/revoke$/.exec(path))) {
+    const { grant, alreadyRevoked, revokedKeys } = revokeGrant(decodeURIComponent(m[1]));
+    if (!alreadyRevoked) {
+      logEvent('grant_revoked', { grantId: grant.id, name: grant.name, revokedKeys, via: via(req) }, 'warn');
+    }
+    return json(res, 200, { grant, revokedKeys });
+  }
+
+  if (method === 'DELETE' && (m = /^\/api\/grants\/([^/]+)$/.exec(path))) {
+    const removed = deleteGrant(decodeURIComponent(m[1]));
+    if (removed.status === 'active') {
+      logEvent('grant_revoked', { grantId: removed.id, name: removed.name, revokedKeys: 0, via: via(req) }, 'warn');
+    }
+    return json(res, 200, { ok: true });
+  }
+
   throw new HttpError(404, 'Not found.');
+}
+
+// ---- Agent self-service API (/g/*) ----
+// Completely separate from /api/* so human sessions and agent grants can never be confused.
+// Authenticated strictly by `Authorization: Bearer wg-...` on loopback, with browser Origin rejected.
+
+function bearerToken(req: http.IncomingMessage): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.toLowerCase().startsWith('bearer ')) return null;
+  return authHeader.slice(7).trim() || null;
+}
+
+function isLoopbackAgentRequest(req: http.IncomingMessage): boolean {
+  const port = req.socket.localPort;
+  const allowed = [`127.0.0.1:${port}`, `localhost:${port}`];
+  if (!allowed.includes(req.headers.host ?? '')) return false;
+  // Browser pages always attach Origin on cross-origin/POST requests; agents never do.
+  if (req.headers.origin !== undefined) return false;
+  return true;
+}
+
+async function routeGrant(req: http.IncomingMessage, res: http.ServerResponse, path: string): Promise<void> {
+  const method = req.method ?? 'GET';
+  const token = bearerToken(req);
+  let m: RegExpExecArray | null;
+
+  if (method === 'GET' && (path === '/g/status' || path === '/g/keys')) {
+    const authRes = authenticateGrant(token);
+    if (!authRes.ok) {
+      if (authRes.expiredGrant) logEvent('grant_expired', { grantId: authRes.expiredGrant.id, name: authRes.expiredGrant.name }, 'warn');
+      return json(res, authRes.status, { error: { message: authRes.message, ...(authRes.code ? { code: authRes.code } : {}) } });
+    }
+    const { grant, usage } = authRes;
+    const usedTokens = usage.tokensIn + usage.tokensOut;
+    return json(res, 200, {
+      grant,
+      keys: listGrantProxies(grant.id),
+      remainingKeys: Math.max(0, grant.maxKeys - usage.keysCreated),
+      remainingBudget: grant.tokenBudget === null ? null : Math.max(0, grant.tokenBudget - usedTokens),
+      proxyOrigin: proxyOrigin(req),
+    });
+  }
+
+  if (method === 'POST' && path === '/g/keys') {
+    const body = await readJson(req, ['credential', 'ttl', 'label', 'models', 'rpm', 'tokenCap', 'refuseUncounted']);
+    const result = mintFromGrant(token, {
+      credential: body.credential === undefined ? undefined : String(body.credential),
+      ttlSeconds: ttlFrom(body.ttl, undefined),
+      label: body.label === undefined || body.label === '' ? undefined : String(body.label),
+      models: body.models,
+      rpm: body.rpm,
+      tokenCap: body.tokenCap,
+      refuseUncounted: body.refuseUncounted,
+    });
+    if (!result.ok) {
+      if (result.expiredGrant) logEvent('grant_expired', { grantId: result.expiredGrant.id, name: result.expiredGrant.name }, 'warn');
+      if (result.limitHit) logEvent('grant_limit_hit', { grantId: result.limitHit.grant.id, name: result.limitHit.grant.name, limit: result.limitHit.kind }, 'warn');
+      return json(res, result.status, { error: { message: result.message, ...(result.code ? { code: result.code } : {}) } });
+    }
+    if (result.isFirstUse) {
+      logEvent('grant_first_used', {
+        grantId: result.grant.id,
+        name: result.grant.name,
+        proxyId: result.issued.proxy.id,
+        credential: result.issued.proxy.credentialName,
+      }, 'warn');
+    }
+    logEvent('grant_key_issued', {
+      grantId: result.grant.id,
+      name: result.grant.name,
+      proxyId: result.issued.proxy.id,
+      credential: result.issued.proxy.credentialName,
+      label: result.issued.proxy.label,
+    }, 'warn');
+    const usedTokens = result.grant.usage.tokensIn + result.grant.usage.tokensOut;
+    return json(res, 201, {
+      ...issuedBody(req, result.issued),
+      grant: result.grant,
+      remainingKeys: Math.max(0, result.grant.maxKeys - result.grant.usage.keysCreated),
+      remainingBudget: result.grant.tokenBudget === null ? null : Math.max(0, result.grant.tokenBudget - usedTokens),
+    });
+  }
+
+  if (method === 'POST' && (m = /^\/g\/keys\/([a-f0-9]+)\/renew$/.exec(path))) {
+    const body = await readJson(req, ['ttl']);
+    const result = renewGrantKey(token, m[1], ttlFrom(body.ttl, undefined));
+    if (!result.ok) {
+      if (result.expiredGrant) logEvent('grant_expired', { grantId: result.expiredGrant.id, name: result.expiredGrant.name }, 'warn');
+      if (result.limitHit) logEvent('grant_limit_hit', { grantId: result.limitHit.grant.id, name: result.limitHit.grant.name, limit: result.limitHit.kind, proxyId: m[1] }, 'warn');
+      return json(res, result.status, { error: { message: result.message, ...(result.code ? { code: result.code } : {}) } });
+    }
+    logEvent('key_renewed', { proxyId: result.proxy.id, grantId: result.grant.id }, 'warn');
+    return json(res, 200, { proxy: result.proxy, baseUrl: `${proxyOrigin(req)}/p/${result.proxy.id}` });
+  }
+
+  if (method === 'POST' && (m = /^\/g\/keys\/([a-f0-9]+)\/expire$/.exec(path))) {
+    const result = expireGrantKey(token, m[1]);
+    if (!result.ok) {
+      if (result.expiredGrant) logEvent('grant_expired', { grantId: result.expiredGrant.id, name: result.expiredGrant.name }, 'warn');
+      return json(res, result.status, { error: { message: result.message, ...(result.code ? { code: result.code } : {}) } });
+    }
+    return json(res, 200, { proxy: result.proxy });
+  }
+
+  throw new HttpError(404, 'Not found.');
+}
+
+/** Handles /g/* agent grant self-service routes. Returns false if the request is not under /g/. */
+export function handleGrantApi(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+  const path = (req.url ?? '/').split('?')[0];
+  if (!path.startsWith('/g/')) return false;
+  if (!isLoopbackAgentRequest(req)) {
+    json(res, 403, { error: { message: 'Forbidden.' } });
+    return true;
+  }
+  routeGrant(req, res, path).catch((err: Error) => {
+    const status = err instanceof HttpError ? err.status : 400;
+    json(res, status, { error: { message: err.message } });
+  });
+  return true;
 }
 
 /** Handles the dashboard page and /api/*. Returns false if the request belongs to someone else. */

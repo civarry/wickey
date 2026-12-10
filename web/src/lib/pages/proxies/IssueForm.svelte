@@ -1,4 +1,5 @@
 <script lang="ts">
+  import KeyRound from '@lucide/svelte/icons/key-round';
   import Plus from '@lucide/svelte/icons/plus';
   import { untrack } from 'svelte';
   import { Cancelled, issueProxy } from '../../api.ts';
@@ -21,8 +22,9 @@
     credential: string;
     onaddcredential: () => void;
     onissued: (id: string, token: string) => void;
+    oncreategrant: () => void;
   }
-  let { credential = $bindable(), onaddcredential, onissued }: Props = $props();
+  let { credential = $bindable(), onaddcredential, onissued, oncreategrant }: Props = $props();
 
   const PRESETS = [
     { value: '15m', label: '15 min' },
@@ -196,6 +198,15 @@
       <SectionMarker n={2} />
       <h2 id="issue-heading" class="text-[15px] font-semibold">Issue a proxy key</h2>
     </div>
+  {/snippet}
+  {#snippet actions()}
+    {#if app.grants.length === 0}
+      <Tooltip focusable={empty} text={empty ? 'Add a credential first.' : 'Create a temporary grant so an agent can mint its own short-lived keys within limits you choose.'}>
+        <Button variant="secondary" size="sm" disabled={empty} onclick={oncreategrant}>
+          <KeyRound size={14} aria-hidden="true" />Give an agent access
+        </Button>
+      </Tooltip>
+    {/if}
   {/snippet}
 
   <form id="issue-form" onsubmit={submit} class="flex flex-col gap-4 p-4">

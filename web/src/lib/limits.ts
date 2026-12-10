@@ -42,13 +42,20 @@ export function draftFromProxy(p: Proxy): LimitsDraft {
   return d;
 }
 
-/** Whole number with an optional k / m suffix ("100k"). */
-function count(raw: string, what: string): number | null {
+/** Whole number with an optional k / m suffix ("100k"). Returns null when invalid. */
+export function parseTokenCount(raw: string): number | null {
   const t = raw.trim().toLowerCase().replace(/[,_\s]/g, '');
   if (!t) return null;
   const m = /^(\d+)([km]?)$/.exec(t);
   const n = m ? Number(m[1]) * (m[2] === 'k' ? 1e3 : m[2] === 'm' ? 1e6 : 1) : NaN;
-  if (!Number.isSafeInteger(n) || n < 1) throw new Error(`${what} must be a whole number of at least 1 (for example 30, or 100k for tokens).`);
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
+}
+
+/** Whole number with an optional k / m suffix ("100k"). */
+function count(raw: string, what: string): number | null {
+  if (!raw.trim()) return null;
+  const n = parseTokenCount(raw);
+  if (n === null) throw new Error(`${what} must be a whole number of at least 1 (for example 30, or 100k for tokens).`);
   return n;
 }
 

@@ -90,6 +90,20 @@ export function describeEvent(e: EventLike): string {
     case 'presence_repaired': return `Presence mode was repaired: the helper was rebuilt${d.newKey === true ? ' and a new Secure Enclave key was made' : ''}.`;
     case 'recovery_used': return 'The presence recovery code was used.';
     case 'presence_helper_mismatch': return `The presence helper did not match what was recorded, so the approval was refused${d.stage === 'unwrap' ? ' (the vault would not open after the approval)' : ''}.`;
+    case 'grant_created': return `An agent grant${quoted(d.name)} was created.`;
+    case 'grant_first_used': return `Agent grant${quoted(d.name)} was used for the first time (proxy ${clipText(d.proxyId, 32)}).`;
+    case 'grant_key_issued': {
+      const cred = clipText(d.credential);
+      return `Agent grant${quoted(d.name)} created a key${cred ? ` for credential "${cred}"` : ''} (proxy ${clipText(d.proxyId, 32)}).`;
+    }
+    case 'grant_budget_80': return `Agent grant${quoted(d.name)} reached 80% of its token budget${typeof d.used === 'number' && typeof d.budget === 'number' ? ` (${d.used} of ${d.budget})` : ''}.`;
+    case 'grant_limit_hit': {
+      const why = clipText(d.limit, 32);
+      const model = clipText(d.model, 48);
+      return `Agent grant${quoted(d.name)} hit a limit${why ? ` (${why}${model ? `: ${model}` : ''})` : ''}.`;
+    }
+    case 'grant_revoked': return `Agent grant${quoted(d.name)} was revoked${typeof d.revokedKeys === 'number' && d.revokedKeys > 0 ? ` (${d.revokedKeys} active key${d.revokedKeys === 1 ? '' : 's'} stopped)` : ''}.`;
+    case 'grant_expired': return `Agent grant${quoted(d.name)} expired.`;
     case 'tamper_detected': {
       if (typeof d.what === 'string') return `Signs of tampering: the stored ${clipText(d.what, 48)} failed its signature check.`;
       const why = ANCHOR_WORDS[clipText(d.anchor, 24)];
@@ -126,13 +140,20 @@ export const TYPE_LABEL: Record<string, string> = {
   presence_repaired: 'Presence repaired',
   recovery_used: 'Recovery code used',
   presence_helper_mismatch: 'Presence helper mismatch',
+  grant_created: 'Grant created',
+  grant_first_used: 'Grant first used',
+  grant_key_issued: 'Grant key issued',
+  grant_budget_80: 'Grant 80% budget',
+  grant_limit_hit: 'Grant limit hit',
+  grant_revoked: 'Grant revoked',
+  grant_expired: 'Grant expired',
   tamper_detected: 'Tampering detected',
 };
 
 // ---- "since your last visit" ----
 
 /** Events that are routine and would only bury the ones that matter. */
-const ROUTINE = new Set(['signed_in', 'locked', 'checkpoint', 'limits_tightened']);
+const ROUTINE = new Set(['signed_in', 'locked', 'checkpoint', 'limits_tightened', 'grant_key_issued']);
 
 /**
  * The bucket an event counts in for the banner, or null when it stays out of it (still in the
@@ -168,6 +189,12 @@ const PHRASE: Record<string, [string, string]> = {
   presence_repaired: ['presence repair', 'presence repairs'],
   recovery_used: ['recovery code use', 'recovery code uses'],
   presence_helper_mismatch: ['presence helper mismatch', 'presence helper mismatches'],
+  grant_created: ['grant created', 'grants created'],
+  grant_first_used: ['grant first used', 'grants first used'],
+  grant_budget_80: ['grant at 80% budget', 'grants at 80% budget'],
+  grant_limit_hit: ['grant limit hit', 'grant limit hits'],
+  grant_revoked: ['grant revoked', 'grants revoked'],
+  grant_expired: ['grant expired', 'grants expired'],
   tamper_detected: ['tamper detection', 'tamper detections'],
 };
 

@@ -431,6 +431,38 @@ computer.
 - Text is passed to the OS helper as arguments, never inside a script, so a key label cannot inject
   code. Notifications carry ids and labels only, never a key or passphrase.
 
+## Agent grants
+
+Agent grants let a human delegate limited key-minting to an autonomous agent without sharing the
+passphrase or real provider keys.
+
+- **Bearer secret in the agent's environment:** A grant token (`wg-...`) is a bearer secret,
+  typically passed via `WICKEY_GRANT`. Any program running in that environment can read it and mint
+  short-lived proxy keys within the grant's limits until the grant expires or is revoked. Keep
+  grant lifetimes short, set a key count, a per-key lifetime cap, and a shared token budget.
+- **Human-gated creation:** `POST /api/grants` (and `wickey grant create`) always requires the
+  passphrase even during the grace period, and triggers a Secure Enclave approval when presence
+  mode is on. Revoking a grant needs only a session (or `wickey grant revoke <name>`), and stops
+  both the grant and every key it created immediately.
+- **Strict boundary isolation:** Agent self-service endpoints live under `/g/*` (separate from
+  `/api/*` and `/p/*`), accept only `Authorization: Bearer wg-...` on loopback, ignore cookies, and
+  reject requests carrying an `Origin` header (blocking browser CSRF). Grant tokens are never
+  accepted as proxy keys (`sk-wick-`), proxy keys are never accepted on `/g/*`, and a grant can
+  only list, renew, or expire keys it created itself (foreign keys answer 404). Grants cannot
+  create other grants (no chaining), touch credentials, loosen limits, or change security settings.
+- **Signed records, shared budget, and rollback:** `grants` and `grant_usage` are HMAC-signed with
+  the vault MAC key, and every child proxy row binds `grant_id` inside its HMAC signature so
+  stripping `grant_id` in SQLite invalidates the key. Concurrent requests across multiple keys of
+  the same grant share in-memory reservations (`grantReservations`, capped at 8 in flight) and
+  update `proxy_usage` and `grant_usage` in a single `BEGIN IMMEDIATE` transaction. While running,
+  in-memory version and usage high-water marks catch snapshot rollbacks (`403 usage_rollback`).
+- **Stored hashed, shown once:** Like proxy keys, grant tokens are 256-bit random values shown once
+  at creation and stored only as SHA-256 + the last 5 characters. `events.ts` refuses `wg-` values
+  and `logfile.ts` redacts them.
+- **Audit and notifications:** Grant actions are recorded in the signed event log. Desktop
+  notifications fire on creation, first use, 80% budget reached, limit hits (coalesced), revocation,
+  and expiry (not on routine individual key mints, which stay in the event log).
+
 ## Other known limits
 
 - A key you put in your shell environment (`wickey env`, or one you exported yourself) is
