@@ -95,6 +95,7 @@ From source, if you want to hack on it (runs the TypeScript directly, no build s
 ```sh
 git clone https://github.com/civarry/wickey.git && cd wickey
 npm install      # dev tools only
+npm run build    # builds the dashboard
 npm link         # puts `wickey` on your PATH
 ```
 

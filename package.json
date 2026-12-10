@@ -25,7 +25,6 @@
     "build": "vite build --config web/vite.config.ts",
     "dev:web": "vite --config web/vite.config.ts",
     "check": "svelte-check --workspace web --tsconfig ./tsconfig.json",
-    "prepare": "npm run build",
     "build:cli": "tsc -p tsconfig.build.json",
     "prepack": "npm run build && npm run build:cli",
     "postpack": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""

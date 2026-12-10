@@ -21,6 +21,7 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      - run: npm run build
       - run: npx tsc
       - run: npm test
       # Node won't run TypeScript from node_modules, so prove the published shape (compiled dist/) works.

@@ -38,6 +38,7 @@ jobs:
             exit 1
           fi
       - run: npm ci
+      - run: npm run build
       - run: npx tsc
       - run: npm test
       - name: Stage on npm with provenance
