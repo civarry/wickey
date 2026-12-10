@@ -112,7 +112,7 @@ function call(k: { id: string; token: string }, opts: { method?: string; path?: 
   const headers: Record<string, string> = { 'x-mock': opts.mock ?? 'chat', authorization: `Bearer ${k.token}`, ...opts.headers };
   if (body) { headers['content-type'] ??= 'application/json'; headers['content-length'] = String(body.length); }
   return new Promise((resolve, reject) => {
-    const r = http.request(`${proxyBase}/p/${k.id}${opts.path ?? '/chat/completions'}`, { method: opts.method ?? (body ? 'POST' : 'GET'), headers }, (res) => {
+    const r = http.request(`${proxyBase}/p/${k.id}${opts.path ?? '/chat/completions'}`, { agent: false, method: opts.method ?? (body ? 'POST' : 'GET'), headers }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {

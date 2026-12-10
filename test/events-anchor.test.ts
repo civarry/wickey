@@ -66,7 +66,7 @@ test('first start with no log and no anchor is ok; appends write the anchor (060
   const a = JSON.parse(fs.readFileSync(anchorFile, 'utf8'));
   assert.equal(a.seq, 3);
   assert.equal(a.hash, JSON.parse(readLines()[2]).hash);
-  assert.equal(fs.statSync(anchorFile).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(anchorFile).mode & 0o777, 0o600);
   assert.equal(kcValue(), `3:${a.hash}`);
   assert.equal(ev.checkAnchor(), 'ok');
   assert.equal(ev.verifyLog().anchor, 'ok');

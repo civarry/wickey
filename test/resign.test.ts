@@ -7,7 +7,10 @@ import { after, test } from 'node:test';
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wickey-resign-test-'));
 process.env.WICKEY_HOME = home;
 process.env.WICKEY_SCRYPT_N = '1024';
-after(() => fs.rmSync(home, { recursive: true, force: true }));
+after(() => {
+  store.closeStore();
+  fs.rmSync(home, { recursive: true, force: true });
+});
 
 const store = await import('../src/store.ts');
 const vault = await import('../src/vault.ts');

@@ -76,7 +76,7 @@ test('appends chain correctly, are signed, and verify ok; file is 0600', () => {
   assert.deepEqual(l.map((e) => e.seq), [1, 2, 3, 4, 5]);
   assert.equal(l[1].prev, l[0].hash);
   assert.ok(l.every((e) => typeof e.mac === 'string'));
-  assert.equal(fs.statSync(logFile).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(logFile).mode & 0o777, 0o600);
 });
 
 test('two appends in the same tick both land, in order', () => {

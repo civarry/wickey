@@ -1337,15 +1337,25 @@ export function logRequest(entry: {
   renewedTo?: number | null;
 }): void {
   const d = open();
-  d.prepare('INSERT INTO requests (proxy_id, at, model, status, tokens_in, tokens_out, duration_ms, refused_reason, event, renewed_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(entry.proxyId, entry.at, entry.model ? entry.model.slice(0, 200) : null, entry.status,
-      entry.tokensIn ?? null, entry.tokensOut ?? null, Math.max(0, Math.round(entry.durationMs)), entry.refusedReason ?? null,
-      entry.event ?? null, entry.renewedTo ?? null);
-  d.prepare('DELETE FROM requests WHERE proxy_id = ? AND at < ?').run(entry.proxyId, Date.now() - LOG_MAX_AGE_MS);
-  d.prepare('DELETE FROM requests WHERE proxy_id = ? AND refused_reason IS NULL AND id NOT IN (SELECT id FROM requests WHERE proxy_id = ? AND refused_reason IS NULL ORDER BY id DESC LIMIT ?)')
-    .run(entry.proxyId, entry.proxyId, LOG_MAX_ROWS);
-  d.prepare('DELETE FROM requests WHERE proxy_id = ? AND refused_reason IS NOT NULL AND id NOT IN (SELECT id FROM requests WHERE proxy_id = ? AND refused_reason IS NOT NULL ORDER BY id DESC LIMIT ?)')
-    .run(entry.proxyId, entry.proxyId, LOG_MAX_REFUSED_ROWS);
+  d.exec('BEGIN IMMEDIATE');
+  try {
+    d.prepare('INSERT INTO requests (proxy_id, at, model, status, tokens_in, tokens_out, duration_ms, refused_reason, event, renewed_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(entry.proxyId, entry.at, entry.model ? entry.model.slice(0, 200) : null, entry.status,
+        entry.tokensIn ?? null, entry.tokensOut ?? null, Math.max(0, Math.round(entry.durationMs)), entry.refusedReason ?? null,
+        entry.event ?? null, entry.renewedTo ?? null);
+    d.prepare('DELETE FROM requests WHERE proxy_id = ? AND at < ?').run(entry.proxyId, Date.now() - LOG_MAX_AGE_MS);
+    if (entry.refusedReason == null) {
+      d.prepare('DELETE FROM requests WHERE proxy_id = ? AND refused_reason IS NULL AND id NOT IN (SELECT id FROM requests WHERE proxy_id = ? AND refused_reason IS NULL ORDER BY id DESC LIMIT ?)')
+        .run(entry.proxyId, entry.proxyId, LOG_MAX_ROWS);
+    } else {
+      d.prepare('DELETE FROM requests WHERE proxy_id = ? AND refused_reason IS NOT NULL AND id NOT IN (SELECT id FROM requests WHERE proxy_id = ? AND refused_reason IS NOT NULL ORDER BY id DESC LIMIT ?)')
+        .run(entry.proxyId, entry.proxyId, LOG_MAX_REFUSED_ROWS);
+    }
+    d.exec('COMMIT');
+  } catch (err) {
+    try { d.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    throw err;
+  }
 }
 
 /** Newest first. */

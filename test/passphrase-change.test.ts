@@ -127,7 +127,7 @@ test('changing works, ends the grace period, and keeps secrets and signatures va
   assert.equal(opensWith(NEW), true);
   assert.equal(vault.getSecret(store.getCredential('work')!.id), 'sk-REAL-work-key');
   assert.equal(store.authorize(issued.id, issued.token).ok, true, 'row signatures still verify');
-  assert.equal(fs.statSync(path.join(home, 'vault.json')).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(home, 'vault.json')).mode & 0o777, 0o600);
   assert.deepEqual(fs.readdirSync(home).filter((f) => f.endsWith('.tmp')), [], 'no temp file left behind');
 });
 

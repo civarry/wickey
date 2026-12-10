@@ -43,7 +43,7 @@ after(() => {
 async function api(method: string, p: string, body?: Record<string, unknown>) {
   const cookie = await sessionCookie();
   return fetch(`http://127.0.0.1:${port}${p}`, {
-    method, headers: { 'x-wickey': '1', 'content-type': 'application/json', cookie }, body: body ? JSON.stringify(body) : undefined,
+    method, headers: { 'x-wickey': '1', 'content-type': 'application/json', connection: 'close', cookie }, body: body ? JSON.stringify(body) : undefined,
   }).then(async (r) => ({ status: r.status, body: await r.json() as any }));
 }
 /** Edits the SQLite file directly, as a local program that lacks the passphrase would. */
