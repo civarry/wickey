@@ -7,6 +7,7 @@ import { PROVIDERS, isProvider } from './providers.ts';
 import { commandLine, humanRequired, noTerminalMessage } from './human.ts';
 import { hasTerminal, promptHidden, promptVisible, readPiped } from './prompt.ts';
 import { RotatingLog, hardenDataDir, redirectOutput } from './logfile.ts';
+import { localFetch, type LocalResponse } from './localhttp.ts';
 import { createProxyServer } from './proxy.ts';
 import { isProxyRunning, performReset, planReset } from './reset.ts';
 import { runServiceCommand } from './service.ts';
@@ -162,14 +163,14 @@ function url(path: string): string {
   return `http://${host}:${port}${path}`;
 }
 
-function cookieFrom(res: Response): string | null {
+function cookieFrom(res: LocalResponse): string | null {
   const first = res.headers.get('set-cookie')?.split(';')[0];
   return first && first.includes('=') ? first : null;
 }
 
-async function send(method: string, path: string, body: Record<string, unknown>, cookie: string | null): Promise<Response> {
+async function send(method: string, path: string, body: Record<string, unknown>, cookie: string | null): Promise<LocalResponse> {
   try {
-    return await fetch(url(path), {
+    return await localFetch(url(path), {
       method,
       headers: { [BRAND.requestHeader]: '1', [VIA_HEADER]: 'cli', 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
       body: method === 'GET' ? undefined : JSON.stringify(body),
@@ -184,7 +185,7 @@ async function endCliSession(): Promise<void> {
   const cookie = cli.cookie;
   cli.cookie = null;
   if (!cookie) return;
-  await fetch(url('/api/signout'), { method: 'POST', headers: { [BRAND.requestHeader]: '1', [VIA_HEADER]: 'cli', cookie } }).catch(() => {});
+  await localFetch(url('/api/signout'), { method: 'POST', headers: { [BRAND.requestHeader]: '1', [VIA_HEADER]: 'cli', cookie } }).catch(() => {});
 }
 
 async function failAfterSignOut(message: string): Promise<never> {
@@ -195,7 +196,7 @@ async function failAfterSignOut(message: string): Promise<never> {
 /** Tells the person, before the system prompt appears, exactly what it will say and when to approve it. Best effort. */
 async function approvalHint(action: PresenceAction): Promise<void> {
   try {
-    const res = await fetch(url('/api/session-status'), { headers: { [BRAND.requestHeader]: '1', [VIA_HEADER]: 'cli' } });
+    const res = await localFetch(url('/api/session-status'), { headers: { [BRAND.requestHeader]: '1', [VIA_HEADER]: 'cli' }, timeoutMs: 2000 });
     const j: any = await res.json();
     if (j?.presence === true) {
       process.stderr.write(`Presence mode is on. Approve the system prompt that says "${presenceReason(action, 'cli')}". Only approve it if you just ran this command.\n`);
@@ -281,9 +282,9 @@ function envLines(proxy: Proxy, token: string, powershell?: boolean): string {
 async function callGrant(method: string, path: string, body?: Record<string, unknown>): Promise<any> {
   const token = envVar('GRANT')?.trim();
   if (!token) fail(`Set ${BRAND.envPrefix}GRANT=wg-... in your environment first.`);
-  let res: Response;
+  let res: LocalResponse;
   try {
-    res = await fetch(url(path), {
+    res = await localFetch(url(path), {
       method,
       headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,

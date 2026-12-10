@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { config } from './config.ts';
 import { appendEvent } from './events.ts';
+import { localFetch } from './localhttp.ts';
 
 // Forgot-passphrase path. There is no recovery by design, so the only way out is to delete the
 // vault and start over. This lives in the CLI only: an HTTP endpoint for it would let any local
@@ -50,7 +51,7 @@ export function planReset(): ResetPlan {
 export async function isProxyRunning(): Promise<boolean> {
   const { host, port } = config();
   try {
-    const res = await fetch(`http://${host}:${port}/health`, { signal: AbortSignal.timeout(1500) });
+    const res = await localFetch(`http://${host}:${port}/health`, { timeoutMs: 1500 });
     return res.ok && (await res.json())?.ok === true;
   } catch {
     return false;

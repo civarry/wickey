@@ -199,3 +199,37 @@ test('GET /api/events filters by date bounds and search query while preserving w
   assert.equal((await req('GET', `/api/events?from=${now}&to=${now - 1000}`)).status, 400);
   assert.equal((await req('GET', `/api/events?q=${'x'.repeat(121)}`)).status, 400);
 });
+
+// ---- 4. localFetch (node:http loopback client) ----
+
+test('localFetch rejects cleanly on closed ports, mid-connect drops, and timeouts without throwing uncaught errors', async () => {
+  const { localFetch } = await import('../src/localhttp.ts');
+  // Normal JSON + header read
+  const ok = await localFetch(`http://127.0.0.1:${port}/health`, { timeoutMs: 1500 });
+  assert.equal(ok.ok, true);
+  assert.equal((await ok.json()).ok, true);
+
+  // Server that immediately destroys sockets on connection (simulates service shutdown mid-probe)
+  const dropper = net.createServer((sock) => sock.destroy());
+  await new Promise<void>((r) => dropper.listen(0, '127.0.0.1', () => r()));
+  const dropPort = (dropper.address() as net.AddressInfo).port;
+  try {
+    await Promise.all(
+      Array.from({ length: 10 }, () =>
+        assert.rejects(() => localFetch(`http://127.0.0.1:${dropPort}/health`, { timeoutMs: 1000 })),
+      ),
+    );
+  } finally {
+    dropper.close();
+  }
+
+  // Server that never answers (tests timeoutMs)
+  const stall = net.createServer(() => {});
+  await new Promise<void>((r) => stall.listen(0, '127.0.0.1', () => r()));
+  const stallPort = (stall.address() as net.AddressInfo).port;
+  try {
+    await assert.rejects(() => localFetch(`http://127.0.0.1:${stallPort}/health`, { timeoutMs: 80 }), /timed out/i);
+  } finally {
+    stall.close();
+  }
+});

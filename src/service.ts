@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BRAND, envVar } from './brand.ts';
 import { config } from './config.ts';
+import { localFetch } from './localhttp.ts';
 
 // Start-on-login for the proxy. The service always starts LOCKED: it serves the dashboard and
 // refuses key requests until someone unlocks it once. The passphrase is never stored anywhere.
@@ -135,7 +136,7 @@ async function sessionState(): Promise<{ vault: boolean; unlocked: boolean } | n
   const { host, port } = config();
   try {
     // The sign-in status needs no session and carries no proxy or credential data.
-    const res = await fetch(`http://${host}:${port}/api/session-status`, { headers: { [BRAND.requestHeader]: '1' }, signal: AbortSignal.timeout(1500) });
+    const res = await localFetch(`http://${host}:${port}/api/session-status`, { headers: { [BRAND.requestHeader]: '1' }, timeoutMs: 1500 });
     const s = await res.json();
     return res.ok && s && typeof s.vault === 'boolean' ? { vault: s.vault, unlocked: !!s.unlocked } : null;
   } catch {
@@ -146,7 +147,7 @@ async function sessionState(): Promise<{ vault: boolean; unlocked: boolean } | n
 async function probePort(): Promise<PortState> {
   const { host, port } = config();
   try {
-    const res = await fetch(`http://${host}:${port}/health`, { signal: AbortSignal.timeout(1500) });
+    const res = await localFetch(`http://${host}:${port}/health`, { timeoutMs: 1500 });
     if (res.ok && (await res.json())?.ok === true) return 'wickey';
   } catch { /* not our proxy, or nothing there */ }
   return new Promise((resolve) => {
