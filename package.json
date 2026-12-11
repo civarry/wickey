@@ -1,6 +1,6 @@
 {
   "name": "wickey",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Local proxy that hands out short-lived, limited LLM API keys from an encrypted, passphrase-locked vault.",
   "type": "module",
   "bin": {
